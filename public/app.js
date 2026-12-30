@@ -726,33 +726,38 @@ function savedTag(r) {
   if (r.saved.reading === 'read') return 'Já lido';
   return 'Na lista';
 }
-// Apagar o texto da busca limpa os resultados na hora e volta à lista normal.
-// O contador invalida respostas atrasadas: se a pessoa limpar (ou buscar de
-// novo) enquanto uma busca está em andamento, a resposta antiga é ignorada.
+// Busca ao vivo: sem botão, os resultados aparecem conforme digita
+// (a partir de 2 caracteres, com debounce). Apagar o texto limpa os
+// resultados na hora e volta à lista normal. O contador + AbortController
+// invalidam respostas atrasadas: se a pessoa limpar ou continuar digitando
+// enquanto uma busca está em andamento, a resposta antiga é ignorada e a
+// requisição é cancelada, sem sobrecarregar o servidor. Termos repetidos
+// vêm de um cache simples em memória.
+const SEARCH_MIN = 2;
+const SEARCH_DEBOUNCE_MS = 350;
 let searchSeq = 0;
+let searchTimer = null;
+let searchAbort = null;
+let searchInFlightQ = null;
+const searchCache = new Map(); // termo normalizado -> resultados
+const searchKey = (q) => q.toLowerCase().replace(/\s+/g, ' ');
 function clearSearch() {
   searchSeq++;
+  clearTimeout(searchTimer);
+  if (searchAbort) searchAbort.abort();
+  searchAbort = null;
+  searchInFlightQ = null;
   $('#search-results').innerHTML = '';
   $('#search-results').onclick = null;
   const hint = $('#search-hint');
   hint.textContent = '';
   hint.hidden = true;
-  $('#search-btn').disabled = false;
 }
-async function doSearch() {
-  const q = $('#search').value.trim();
-  if (!q) { clearSearch(); return; }
-  const seq = ++searchSeq;
+function renderSearchResults(results) {
   const hint = $('#search-hint');
-  hint.hidden = false;
-  hint.textContent = 'Buscando edições em português…';
-  $('#search-btn').disabled = true;
-  try {
-    const { results } = await api(`/api/search?q=${encodeURIComponent(q)}`);
-    if (seq !== searchSeq) return; // limpou ou buscou outra coisa no caminho
-    hint.textContent = results.length ? '' : 'Nada encontrado em português para essa busca.';
-    hint.hidden = !hint.textContent;
-    $('#search-results').innerHTML = results.map((r, i) => `
+  hint.textContent = results.length ? '' : 'Nada encontrado em português para essa busca.';
+  hint.hidden = !hint.textContent;
+  $('#search-results').innerHTML = results.map((r, i) => `
       <article class="book" data-result="${i}">
         ${coverHtml(r)}
         <div class="book-main">
@@ -769,37 +774,77 @@ async function doSearch() {
           </div>
         </div>
       </article>`).join('');
-    $('#search-results').onclick = async (e) => {
-      const btn = e.target.closest('[data-add]');
-      if (!btn) return;
-      const r = results[Number(btn.dataset.add)];
-      const mode = btn.dataset.mode;
-      btn.disabled = true;
-      try {
-        const { book } = await api('/api/books', {
-          method: 'POST',
-          body: { ...r, possession: mode === 'read' ? 'none' : mode,
-                  reading: mode === 'read' ? 'read' : 'unread' },
-        });
-        books.push(book);
-        btn.parentElement.innerHTML = `<span class="chip">${ICON.check} Adicionado</span>`;
-        render();
-        toast(`“${book.title}” adicionado.`);
-        enrichTried = false; maybeEnrich();
-      } catch (err) { toast(err.message); btn.disabled = false; }
-    };
+  $('#search-results').onclick = async (e) => {
+    const btn = e.target.closest('[data-add]');
+    if (!btn) return;
+    const r = results[Number(btn.dataset.add)];
+    const mode = btn.dataset.mode;
+    btn.disabled = true;
+    try {
+      const { book } = await api('/api/books', {
+        method: 'POST',
+        body: { ...r, possession: mode === 'read' ? 'none' : mode,
+                reading: mode === 'read' ? 'read' : 'unread' },
+      });
+      books.push(book);
+      // mantém o cache coerente: se o termo voltar, mostra como já salvo
+      r.saved = { possession: book.possession, reading: book.reading };
+      btn.parentElement.innerHTML = `<span class="chip">${ICON.check} Adicionado</span>`;
+      render();
+      toast(`“${book.title}” adicionado.`);
+      enrichTried = false; maybeEnrich();
+    } catch (err) { toast(err.message); btn.disabled = false; }
+  };
+}
+async function doSearch() {
+  const q = $('#search').value.trim();
+  if (q.length < SEARCH_MIN) { clearSearch(); return; }
+  const key = searchKey(q);
+  if (searchCache.has(key)) {
+    // termo repetido: responde do cache, sem nova requisição
+    searchSeq++;
+    if (searchAbort) searchAbort.abort();
+    searchAbort = null;
+    searchInFlightQ = null;
+    renderSearchResults(searchCache.get(key));
+    return;
+  }
+  if (searchInFlightQ === key) return; // mesma busca já em andamento
+  const seq = ++searchSeq;
+  if (searchAbort) searchAbort.abort(); // cancela a busca anterior
+  searchAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  searchInFlightQ = key;
+  const hint = $('#search-hint');
+  hint.hidden = false;
+  hint.textContent = 'Buscando edições em português…';
+  try {
+    const { results } = await api(`/api/search?q=${encodeURIComponent(q)}`,
+      searchAbort ? { signal: searchAbort.signal } : {});
+    if (seq !== searchSeq) return; // limpou ou continuou digitando no caminho
+    if (searchCache.size >= 30) searchCache.delete(searchCache.keys().next().value);
+    searchCache.set(key, results);
+    renderSearchResults(results);
   } catch (err) {
-    if (seq !== searchSeq) return;
+    if (seq !== searchSeq || err.name === 'AbortError') return;
     hint.textContent = err.message;
     hint.hidden = false;
   } finally {
-    if (seq === searchSeq) $('#search-btn').disabled = false;
+    if (seq === searchSeq) { searchInFlightQ = null; searchAbort = null; }
   }
 }
-$('#search-form').addEventListener('submit', (e) => { e.preventDefault(); doSearch(); });
-const onSearchInput = () => { if (!$('#search').value.trim()) clearSearch(); };
+const onSearchInput = () => {
+  clearTimeout(searchTimer);
+  if ($('#search').value.trim().length < SEARCH_MIN) { clearSearch(); return; }
+  searchTimer = setTimeout(doSearch, SEARCH_DEBOUNCE_MS);
+};
 $('#search').addEventListener('input', onSearchInput);
 $('#search').addEventListener('search', onSearchInput); // "x" nativo do campo
+// Enter busca na hora, sem esperar o debounce
+$('#search-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  clearTimeout(searchTimer);
+  doSearch();
+});
 
 // ---------- importar por link ----------
 $('#link-form').addEventListener('submit', async (e) => {
