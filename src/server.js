@@ -113,6 +113,18 @@ app.get('/api/me', requireAuth, (req, res) => res.json({ user: req.user }));
 // ---------- livros ----------
 const bookOut = (b) => ({ ...b, subjects: JSON.parse(b.subjects || '[]') });
 
+// Atividade para o feed dos amigos (só eventos novos; importação em lote
+// não gera eventos para não inundar o feed). Falha aqui nunca quebra a ação.
+async function logActivity(userId, type, book, rating = null) {
+  try {
+    await db.run(
+      `INSERT INTO activity_events (user_id, type, book_id, book_title, book_authors, cover_url, rating)
+       VALUES (?,?,?,?,?,?,?)`,
+      [userId, type, book.id ?? null, book.title || '', book.authors || '',
+        book.cover_url || null, rating ?? book.rating ?? null]);
+  } catch { /* feed é acessório */ }
+}
+
 app.get('/api/books', requireAuth, h(async (req, res) => {
   const rows = await db.all('SELECT * FROM books WHERE user_id = ? ORDER BY id', [req.user.id]);
   res.json({ books: rows.map(bookOut) });
@@ -144,6 +156,9 @@ app.post('/api/books', requireAuth, h(async (req, res) => {
     Number.isInteger(req.body.current_page) ? req.body.current_page : null,
     clean(req.body.store_name, 120) || null]);
   const book = await db.get('SELECT * FROM books WHERE id = ?', [Number(info.lastInsertRowid)]);
+  if (book.possession === 'want') await logActivity(req.user.id, 'added_want', book);
+  if (book.reading === 'reading') await logActivity(req.user.id, 'started_reading', book);
+  if (book.reading === 'read') await logActivity(req.user.id, 'finished_reading', book);
   res.status(201).json({ book: bookOut(book) });
 }));
 
@@ -217,7 +232,18 @@ app.patch('/api/books/:id', requireAuth, h(async (req, res) => {
     await db.run(`UPDATE books SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`,
       [...keys.map((k) => fields[k]), book.id]);
   }
-  res.json({ book: bookOut(await db.get('SELECT * FROM books WHERE id = ?', [book.id])) });
+  const updated = await db.get('SELECT * FROM books WHERE id = ?', [book.id]);
+  if (fields.possession === 'want' && book.possession !== 'want') {
+    await logActivity(req.user.id, 'added_want', updated);
+  }
+  if (fields.reading === 'reading' && book.reading !== 'reading') {
+    await logActivity(req.user.id, 'started_reading', updated);
+  } else if (fields.reading === 'read' && book.reading !== 'read') {
+    await logActivity(req.user.id, 'finished_reading', updated);
+  } else if (updated.reading === 'read' && fields.rating != null && fields.rating !== book.rating) {
+    await logActivity(req.user.id, 'rated', updated);
+  }
+  res.json({ book: bookOut(updated) });
 }));
 
 app.delete('/api/books/:id', requireAuth, h(async (req, res) => {
@@ -713,7 +739,249 @@ app.post('/api/books/import-link', requireAuth, h(async (req, res) => {
   let book = await db.get('SELECT * FROM books WHERE id = ?', [Number(info.lastInsertRowid)]);
   try { await enrichBook(book); } catch { /* capa tipográfica resolve */ }
   book = await db.get('SELECT * FROM books WHERE id = ?', [book.id]);
+  await logActivity(req.user.id, 'added_want', book);
   res.status(201).json({ book: bookOut(book) });
+}));
+
+// ---------- comunidade (amizades, estante somente leitura, feed) ----------
+// Regras: só amigos aceitos veem a estante/feed um do outro; a privacidade
+// por aba do dono é aplicada no servidor (inclusive escondendo campos);
+// nenhuma rota da comunidade escreve em dados de outro usuário — as rotas
+// de escrita de livros já filtram por user_id do logado.
+const pairOf = (a, b) => (a < b ? [a, b] : [b, a]);
+const maskEmail = (email) => {
+  const [local, domain] = String(email).split('@');
+  if (!domain) return '';
+  return `${(local || '?').charAt(0)}***@${domain}`;
+};
+const publicPerson = (u, relationship = null) => ({
+  id: u.id,
+  name: u.name || 'Sem nome',
+  email_masked: maskEmail(u.email),
+  relationship, // null | 'friends' | 'pending_sent' | 'pending_received'
+});
+async function relationshipBetween(me, other) {
+  const [low, high] = pairOf(me, other);
+  return db.get('SELECT * FROM friendships WHERE user_low = ? AND user_high = ?', [low, high]);
+}
+const relLabel = (row, me) => !row ? null
+  : row.status === 'accepted' ? 'friends'
+  : row.requester_id === me ? 'pending_sent' : 'pending_received';
+async function privacyOf(userId) {
+  const row = await db.get('SELECT * FROM privacy_settings WHERE user_id = ?', [userId]);
+  return {
+    show_want: row ? !!row.show_want : true,
+    show_owned: row ? !!row.show_owned : true,
+    show_read: row ? !!row.show_read : true,
+    show_reading: row ? !!row.show_reading : true,
+  };
+}
+async function areFriends(a, b) {
+  const row = await relationshipBetween(a, b);
+  return row?.status === 'accepted';
+}
+
+app.get('/api/community', requireAuth, h(async (req, res) => {
+  const me = req.user.id;
+  const rows = await db.all(
+    `SELECT f.*, u.id AS other_id, u.name AS other_name, u.email AS other_email
+     FROM friendships f
+     JOIN users u ON u.id = CASE WHEN f.requester_id = ? THEN f.addressee_id ELSE f.requester_id END
+     WHERE f.requester_id = ? OR f.addressee_id = ?
+     ORDER BY f.id DESC`, [me, me, me]);
+  const person = (r) => publicPerson(
+    { id: r.other_id, name: r.other_name, email: r.other_email }, relLabel(r, me));
+  res.json({
+    friends: rows.filter((r) => r.status === 'accepted').map(person),
+    pending_received: rows.filter((r) => r.status === 'pending' && r.addressee_id === me).map(person),
+    pending_sent: rows.filter((r) => r.status === 'pending' && r.requester_id === me).map(person),
+    privacy: await privacyOf(me),
+  });
+}));
+
+app.get('/api/community/search', requireAuth, h(async (req, res) => {
+  const q = clean(req.query.q, 160).toLowerCase();
+  if (q.length < 2) return res.json({ results: [] });
+  const like = `%${q.replace(/[%_]/g, '')}%`;
+  const rows = await db.all(
+    `SELECT id, name, email FROM users
+     WHERE id <> ? AND (lower(name) LIKE ? OR lower(email) LIKE ?)
+     ORDER BY CASE WHEN lower(email) = ? THEN 0 ELSE 1 END, lower(name) LIMIT 20`,
+    [req.user.id, like, like, q]);
+  const results = [];
+  for (const u of rows) {
+    results.push(publicPerson(u, relLabel(await relationshipBetween(req.user.id, u.id), req.user.id)));
+  }
+  res.json({ results });
+}));
+
+app.post('/api/community/friends/request', requireAuth, h(async (req, res) => {
+  const me = req.user.id;
+  let other = null;
+  if (Number.isInteger(req.body.user_id)) {
+    other = await db.get('SELECT id, name, email FROM users WHERE id = ?', [req.body.user_id]);
+  } else if (req.body.email) {
+    other = await db.get('SELECT id, name, email FROM users WHERE email = ?',
+      [clean(req.body.email, 160).toLowerCase()]);
+  }
+  if (!other) return res.status(404).json({ error: 'Não encontrei ninguém com esse e-mail.' });
+  if (other.id === me) return res.status(400).json({ error: 'Você não pode adicionar a si mesmo.' });
+  const existing = await relationshipBetween(me, other.id);
+  if (existing?.status === 'accepted') {
+    return res.status(409).json({ error: 'Vocês já são amigos.' });
+  }
+  if (existing?.status === 'pending') {
+    if (existing.requester_id === me) {
+      return res.status(409).json({ error: 'Pedido já enviado, aguardando aceite.' });
+    }
+    // A outra pessoa já tinha pedido: pedir de volta equivale a aceitar.
+    await db.run("UPDATE friendships SET status = 'accepted' WHERE id = ?", [existing.id]);
+    return res.json({ status: 'friends', person: publicPerson(other, 'friends') });
+  }
+  const [low, high] = pairOf(me, other.id);
+  try {
+    await db.run(
+      `INSERT INTO friendships (requester_id, addressee_id, user_low, user_high, status)
+       VALUES (?,?,?,?,'pending')`, [me, other.id, low, high]);
+  } catch (e) {
+    if (e.code === '23505' || /UNIQUE|duplicate key/i.test(String(e.message))) {
+      return res.status(409).json({ error: 'Já existe um pedido entre vocês.' });
+    }
+    throw e;
+  }
+  res.status(201).json({ status: 'pending_sent', person: publicPerson(other, 'pending_sent') });
+}));
+
+app.post('/api/community/friends/:id/accept', requireAuth, h(async (req, res) => {
+  const otherId = Number(req.params.id);
+  const row = await relationshipBetween(req.user.id, otherId);
+  if (!row || row.status !== 'pending' || row.addressee_id !== req.user.id) {
+    return res.status(404).json({ error: 'Pedido de amizade não encontrado.' });
+  }
+  await db.run("UPDATE friendships SET status = 'accepted' WHERE id = ?", [row.id]);
+  res.json({ status: 'friends' });
+}));
+
+app.post('/api/community/friends/:id/reject', requireAuth, h(async (req, res) => {
+  const otherId = Number(req.params.id);
+  const row = await relationshipBetween(req.user.id, otherId);
+  if (!row || row.status !== 'pending' || row.addressee_id !== req.user.id) {
+    return res.status(404).json({ error: 'Pedido de amizade não encontrado.' });
+  }
+  await db.run('DELETE FROM friendships WHERE id = ?', [row.id]);
+  res.json({ ok: true });
+}));
+
+// Desfazer amizade ou cancelar pedido enviado.
+app.delete('/api/community/friends/:id', requireAuth, h(async (req, res) => {
+  const otherId = Number(req.params.id);
+  const row = await relationshipBetween(req.user.id, otherId);
+  if (!row) return res.status(404).json({ error: 'Amizade não encontrada.' });
+  await db.run('DELETE FROM friendships WHERE id = ?', [row.id]);
+  res.json({ ok: true });
+}));
+
+app.put('/api/community/privacy', requireAuth, h(async (req, res) => {
+  const current = await privacyOf(req.user.id);
+  const next = { ...current };
+  for (const key of ['show_want', 'show_owned', 'show_read', 'show_reading']) {
+    if (typeof req.body[key] === 'boolean') next[key] = req.body[key];
+  }
+  const vals = [next.show_want, next.show_owned, next.show_read, next.show_reading]
+    .map((v) => (v ? 1 : 0));
+  const existing = await db.get('SELECT user_id FROM privacy_settings WHERE user_id = ?', [req.user.id]);
+  if (existing) {
+    await db.run(`UPDATE privacy_settings SET show_want = ?, show_owned = ?,
+      show_read = ?, show_reading = ? WHERE user_id = ?`, [...vals, req.user.id]);
+  } else {
+    await db.run(`INSERT INTO privacy_settings
+      (user_id, show_want, show_owned, show_read, show_reading) VALUES (?,?,?,?,?)`,
+      [req.user.id, ...vals]);
+  }
+  res.json({ privacy: next });
+}));
+
+// Estante do amigo: somente leitura e filtrada pela privacidade do dono.
+app.get('/api/community/friends/:id/shelf', requireAuth, h(async (req, res) => {
+  const friendId = Number(req.params.id);
+  if (!(await areFriends(req.user.id, friendId))) {
+    return res.status(403).json({ error: 'Só amigos aceitos podem ver a estante.' });
+  }
+  const friend = await db.get('SELECT id, name, email FROM users WHERE id = ?', [friendId]);
+  if (!friend) return res.status(404).json({ error: 'Pessoa não encontrada.' });
+  const privacy = await privacyOf(friendId);
+  const rows = await db.all('SELECT * FROM books WHERE user_id = ? ORDER BY id', [friendId]);
+  const visible = [];
+  for (const b of rows) {
+    const inWant = b.possession === 'want' && privacy.show_want;
+    const inOwned = b.possession === 'owned' && privacy.show_owned;
+    const inRead = b.reading === 'read' && privacy.show_read;
+    const inReading = b.reading === 'reading' && privacy.show_reading;
+    if (!inWant && !inOwned && !inRead && !inReading) continue;
+    visible.push({
+      id: b.id,
+      title: b.title,
+      authors: b.authors,
+      cover_url: b.cover_url,
+      description: b.description,
+      pages: b.pages,
+      year: b.year,
+      // Campos de abas ocultas não vazam nem dentro de um livro visível.
+      possession: inWant || inOwned ? b.possession : 'none',
+      reading: inRead || inReading ? b.reading : 'unread',
+      price_cents: inWant ? b.price_cents : null,
+      store_name: inWant ? b.store_name : null,
+      priority: inWant ? b.priority : null,
+      current_page: inReading ? b.current_page : null,
+      rating: inRead ? b.rating : null,
+      review: inRead ? b.review : '',
+    });
+  }
+  res.json({
+    person: publicPerson(friend, 'friends'),
+    privacy,
+    counts: {
+      want: privacy.show_want ? rows.filter((b) => b.possession === 'want').length : null,
+      owned: privacy.show_owned ? rows.filter((b) => b.possession === 'owned').length : null,
+      read: privacy.show_read ? rows.filter((b) => b.reading === 'read').length : null,
+      reading: privacy.show_reading ? rows.filter((b) => b.reading === 'reading').length : null,
+    },
+    books: visible,
+  });
+}));
+
+// Feed: atividade recente dos amigos aceitos, respeitando a privacidade.
+app.get('/api/community/feed', requireAuth, h(async (req, res) => {
+  const me = req.user.id;
+  const friendRows = await db.all(
+    `SELECT CASE WHEN requester_id = ? THEN addressee_id ELSE requester_id END AS friend_id
+     FROM friendships WHERE status = 'accepted' AND (requester_id = ? OR addressee_id = ?)`,
+    [me, me, me]);
+  if (!friendRows.length) return res.json({ events: [] });
+  const ids = friendRows.map((r) => r.friend_id);
+  const placeholders = ids.map(() => '?').join(',');
+  const events = await db.all(
+    `SELECT e.*, u.name AS user_name FROM activity_events e
+     JOIN users u ON u.id = e.user_id
+     WHERE e.user_id IN (${placeholders})
+     ORDER BY e.id DESC LIMIT 100`, ids);
+  const privacyCache = new Map();
+  const visible = [];
+  for (const e of events) {
+    if (!privacyCache.has(e.user_id)) privacyCache.set(e.user_id, await privacyOf(e.user_id));
+    const p = privacyCache.get(e.user_id);
+    const allowed = e.type === 'added_want' ? p.show_want
+      : e.type === 'started_reading' ? p.show_reading
+      : p.show_read; // finished_reading / rated
+    if (!allowed) continue;
+    visible.push({
+      id: e.id, type: e.type, user_id: e.user_id, user_name: e.user_name || 'Sem nome',
+      book_title: e.book_title, book_authors: e.book_authors,
+      cover_url: e.cover_url, rating: e.rating, created_at: e.created_at,
+    });
+    if (visible.length >= 50) break;
+  }
+  res.json({ events: visible });
 }));
 
 app.get('/api/health', (req, res) => res.json({ ok: true, db: db.kind }));

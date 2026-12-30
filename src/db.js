@@ -13,7 +13,7 @@
 const path = require('path');
 const fs = require('fs');
 
-const TABLES_WITH_ID = /^\s*insert\s+into\s+(users|books|recommendations)\b/i;
+const TABLES_WITH_ID = /^\s*insert\s+into\s+(users|books|recommendations|friendships|activity_events)\b/i;
 
 function toPgPlaceholders(sql) {
   let i = 0;
@@ -67,6 +67,37 @@ const SCHEMA_SQLITE = `
     br_checked INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+  CREATE TABLE IF NOT EXISTS friendships (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    requester_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    addressee_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_low INTEGER NOT NULL,
+    user_high INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (user_low, user_high)
+  );
+  CREATE INDEX IF NOT EXISTS idx_friendships_requester ON friendships(requester_id, status);
+  CREATE INDEX IF NOT EXISTS idx_friendships_addressee ON friendships(addressee_id, status);
+  CREATE TABLE IF NOT EXISTS privacy_settings (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    show_want INTEGER NOT NULL DEFAULT 1,
+    show_owned INTEGER NOT NULL DEFAULT 1,
+    show_read INTEGER NOT NULL DEFAULT 1,
+    show_reading INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE TABLE IF NOT EXISTS activity_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    type TEXT NOT NULL CHECK (type IN ('added_want','started_reading','finished_reading','rated')),
+    book_id INTEGER REFERENCES books(id) ON DELETE SET NULL,
+    book_title TEXT NOT NULL DEFAULT '',
+    book_authors TEXT NOT NULL DEFAULT '',
+    cover_url TEXT,
+    rating INTEGER CHECK (rating BETWEEN 1 AND 5),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_activity_user ON activity_events(user_id, id DESC);
 `;
 
 // Colunas adicionadas depois da primeira versão (bancos antigos).
@@ -132,6 +163,37 @@ const SCHEMA_PG = `
     br_checked INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (${NOW_TEXT_PG})
   );
+  CREATE TABLE IF NOT EXISTS friendships (
+    id SERIAL PRIMARY KEY,
+    requester_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    addressee_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_low INTEGER NOT NULL,
+    user_high INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted')),
+    created_at TEXT NOT NULL DEFAULT (${NOW_TEXT_PG}),
+    UNIQUE (user_low, user_high)
+  );
+  CREATE INDEX IF NOT EXISTS idx_friendships_requester ON friendships(requester_id, status);
+  CREATE INDEX IF NOT EXISTS idx_friendships_addressee ON friendships(addressee_id, status);
+  CREATE TABLE IF NOT EXISTS privacy_settings (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    show_want INTEGER NOT NULL DEFAULT 1,
+    show_owned INTEGER NOT NULL DEFAULT 1,
+    show_read INTEGER NOT NULL DEFAULT 1,
+    show_reading INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE TABLE IF NOT EXISTS activity_events (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    type TEXT NOT NULL CHECK (type IN ('added_want','started_reading','finished_reading','rated')),
+    book_id INTEGER REFERENCES books(id) ON DELETE SET NULL,
+    book_title TEXT NOT NULL DEFAULT '',
+    book_authors TEXT NOT NULL DEFAULT '',
+    cover_url TEXT,
+    rating INTEGER CHECK (rating BETWEEN 1 AND 5),
+    created_at TEXT NOT NULL DEFAULT (${NOW_TEXT_PG})
+  );
+  CREATE INDEX IF NOT EXISTS idx_activity_user ON activity_events(user_id, id DESC);
 `;
 
 function createSqliteDb(dbPath) {
