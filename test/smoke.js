@@ -78,6 +78,29 @@ async function main() {
     r = await anon('GET', '/api/books');
     assert(r.data.books.length === 2, 'Ana vê os 2 livros dela após login');
 
+    // prioridade + página atual (ordenação/detalhe do app)
+    r = await ana('POST', '/api/books', { title: 'Livro Prioritário', authors: 'Alguém', priority: 'high', pages: 320, year: 2020 });
+    assert(r.status === 201 && r.data.book.priority === 'high' && r.data.book.pages === 320, 'adicionar com prioridade/páginas/ano');
+    r = await ana('PATCH', `/api/books/${r.data.book.id}`, { current_page: 42 });
+    assert(r.data.book.current_page === 42, 'página atual salva');
+
+    // importação do arquivo real (43 livros) e contadores sobrepostos 31/12/9
+    const importPath = path.join(__dirname, '..', '..', 'your_files', 'meus-livros-importar.json');
+    if (fs.existsSync(importPath)) {
+      const payload = JSON.parse(fs.readFileSync(importPath, 'utf8'));
+      const imp = client();
+      await imp('POST', '/api/register', { name: 'Importador', email: 'imp@exemplo.com', password: 'senha-forte-3' });
+      r = await imp('POST', '/api/books/import', payload);
+      assert(r.data.imported === 43 && r.data.skipped === 0, 'importa os 43 livros');
+      r = await imp('POST', '/api/books/import', payload);
+      assert(r.data.imported === 0 && r.data.skipped === 43, 'reimportar não duplica');
+      r = await imp('GET', '/api/books');
+      const bs = r.data.books;
+      assert(bs.filter((b) => b.possession === 'want').length === 31, 'contador A comprar = 31');
+      assert(bs.filter((b) => b.possession === 'owned').length === 12, 'contador Tenho = 12 (sobreposto)');
+      assert(bs.filter((b) => b.reading === 'read').length === 9, 'contador Lidos = 9 (sobreposto)');
+    }
+
     r = await ana('DELETE', `/api/books/${bookId}`);
     assert(r.status === 200, 'remover livro');
     console.log('\nTodos os testes passaram.');
