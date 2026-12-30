@@ -26,6 +26,8 @@ const SCHEMA_SQLITE = `
     name TEXT NOT NULL DEFAULT '',
     email TEXT NOT NULL UNIQUE COLLATE NOCASE,
     password_hash TEXT NOT NULL,
+    photo TEXT,
+    photo_version TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE TABLE IF NOT EXISTS sessions (
@@ -102,6 +104,12 @@ const SCHEMA_SQLITE = `
 
 // Colunas adicionadas depois da primeira versão (bancos antigos).
 const ADDED_COLUMNS = {
+  users: [
+    // Foto de perfil pequena (data URL JPEG redimensionado no cliente);
+    // fica no banco para sobreviver ao disco efêmero do Render grátis.
+    ['photo', 'TEXT'],
+    ['photo_version', 'TEXT'],
+  ],
   books: [
     ['pages', 'INTEGER'],
     ['year', 'INTEGER'],
@@ -122,6 +130,8 @@ const SCHEMA_PG = `
     name TEXT NOT NULL DEFAULT '',
     email TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
+    photo TEXT,
+    photo_version TEXT,
     created_at TEXT NOT NULL DEFAULT (${NOW_TEXT_PG})
   );
   CREATE TABLE IF NOT EXISTS sessions (

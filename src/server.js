@@ -47,16 +47,23 @@ function parseCookies(req) {
   }
   return out;
 }
+// Foto de perfil: guardada no banco como data URL pequena (o cliente
+// redimensiona para ~256px JPEG antes de enviar) e servida por rota
+// própria, para as listas da Comunidade não carregarem a imagem embutida.
+const avatarUrl = (u) => (u && u.photo_version
+  ? `/api/users/${u.id}/photo?v=${encodeURIComponent(u.photo_version)}` : null);
+const meOut = (u) => ({ id: u.id, name: u.name, email: u.email, avatar_url: avatarUrl(u) });
+
 async function requireAuth(req, res, next) {
   try {
     const token = parseCookies(req).session;
     if (!token) return res.status(401).json({ error: 'Faça login para continuar.' });
     const row = await db.get(
-      `SELECT u.id, u.name, u.email FROM sessions s JOIN users u ON u.id = s.user_id
+      `SELECT u.id, u.name, u.email, u.photo_version FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ? AND s.expires_at > ?`,
       [sha256(token), new Date().toISOString()]);
     if (!row) return res.status(401).json({ error: 'Sessão expirada. Faça login de novo.' });
-    req.user = row;
+    req.user = meOut(row);
     next();
   } catch (e) { next(e); }
 }
@@ -83,7 +90,7 @@ app.post('/api/register', h(async (req, res) => {
     const info = await db.run('INSERT INTO users (name, email, password_hash) VALUES (?,?,?)',
       [name, email, hashPassword(password)]);
     await createSession(res, Number(info.lastInsertRowid));
-    res.status(201).json({ user: { id: Number(info.lastInsertRowid), name, email } });
+    res.status(201).json({ user: { id: Number(info.lastInsertRowid), name, email, avatar_url: null } });
   } catch (e) {
     if (e.code === '23505' || /UNIQUE|duplicate key/i.test(String(e.message))) return res.status(409).json({ error: 'Já existe uma conta com esse e-mail.' });
     throw e;
@@ -98,7 +105,7 @@ app.post('/api/login', h(async (req, res) => {
     return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
   }
   await createSession(res, user.id);
-  res.json({ user: { id: user.id, name: user.name, email: user.email } });
+  res.json({ user: meOut(user) });
 }));
 
 app.post('/api/logout', h(async (req, res) => {
@@ -109,6 +116,55 @@ app.post('/api/logout', h(async (req, res) => {
 }));
 
 app.get('/api/me', requireAuth, (req, res) => res.json({ user: req.user }));
+
+// ---------- foto de perfil ----------
+const PHOTO_MAX_BYTES = 180 * 1024; // o cliente comprime bem abaixo disso
+const PHOTO_TYPES = {
+  'image/jpeg': (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+  'image/png': (b) => b.length > 8 && b.subarray(0, 8).equals(
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+  'image/webp': (b) => b.length > 12 && b.subarray(0, 4).toString() === 'RIFF' &&
+    b.subarray(8, 12).toString() === 'WEBP',
+};
+function parsePhotoDataUrl(value) {
+  const m = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/.exec(String(value || ''));
+  if (!m) return null;
+  const buf = Buffer.from(m[2], 'base64');
+  if (!buf.length || buf.length > PHOTO_MAX_BYTES || !PHOTO_TYPES[m[1]](buf)) return null;
+  return { type: m[1], buf, dataUrl: `data:${m[1]};base64,${buf.toString('base64')}` };
+}
+
+app.put('/api/me/photo', requireAuth, h(async (req, res) => {
+  if (req.body.photo == null) { // remover
+    await db.run('UPDATE users SET photo = NULL, photo_version = NULL WHERE id = ?', [req.user.id]);
+    return res.json({ user: { ...req.user, avatar_url: null } });
+  }
+  const photo = parsePhotoDataUrl(req.body.photo);
+  if (!photo) {
+    return res.status(400).json({
+      error: 'Foto inválida ou grande demais. Use uma imagem JPG, PNG ou WebP.',
+    });
+  }
+  const version = sha256(photo.buf).slice(0, 16);
+  await db.run('UPDATE users SET photo = ?, photo_version = ? WHERE id = ?',
+    [photo.dataUrl, version, req.user.id]);
+  res.json({ user: { ...req.user, avatar_url: avatarUrl({ id: req.user.id, photo_version: version }) } });
+}));
+app.delete('/api/me/photo', requireAuth, h(async (req, res) => {
+  await db.run('UPDATE users SET photo = NULL, photo_version = NULL WHERE id = ?', [req.user.id]);
+  res.json({ user: { ...req.user, avatar_url: null } });
+}));
+
+// Qualquer pessoa logada pode ver a foto de perfil (é o avatar exibido na
+// Comunidade: busca, pedidos, amigos, feed e estante).
+app.get('/api/users/:id/photo', requireAuth, h(async (req, res) => {
+  const row = await db.get('SELECT photo FROM users WHERE id = ?', [Number(req.params.id)]);
+  const photo = row && parsePhotoDataUrl(row.photo);
+  if (!photo) return res.status(404).json({ error: 'Sem foto de perfil.' });
+  res.setHeader('Content-Type', photo.type);
+  res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
+  res.send(photo.buf);
+}));
 
 // ---------- livros ----------
 const bookOut = (b) => ({ ...b, subjects: JSON.parse(b.subjects || '[]') });
@@ -758,6 +814,7 @@ const publicPerson = (u, relationship = null) => ({
   id: u.id,
   name: u.name || 'Sem nome',
   email_masked: maskEmail(u.email),
+  avatar_url: avatarUrl(u),
   relationship, // null | 'friends' | 'pending_sent' | 'pending_received'
 });
 async function relationshipBetween(me, other) {
@@ -784,13 +841,15 @@ async function areFriends(a, b) {
 app.get('/api/community', requireAuth, h(async (req, res) => {
   const me = req.user.id;
   const rows = await db.all(
-    `SELECT f.*, u.id AS other_id, u.name AS other_name, u.email AS other_email
+    `SELECT f.*, u.id AS other_id, u.name AS other_name, u.email AS other_email,
+            u.photo_version AS other_photo_version
      FROM friendships f
      JOIN users u ON u.id = CASE WHEN f.requester_id = ? THEN f.addressee_id ELSE f.requester_id END
      WHERE f.requester_id = ? OR f.addressee_id = ?
      ORDER BY f.id DESC`, [me, me, me]);
   const person = (r) => publicPerson(
-    { id: r.other_id, name: r.other_name, email: r.other_email }, relLabel(r, me));
+    { id: r.other_id, name: r.other_name, email: r.other_email, photo_version: r.other_photo_version },
+    relLabel(r, me));
   res.json({
     friends: rows.filter((r) => r.status === 'accepted').map(person),
     pending_received: rows.filter((r) => r.status === 'pending' && r.addressee_id === me).map(person),
@@ -804,7 +863,7 @@ app.get('/api/community/search', requireAuth, h(async (req, res) => {
   if (q.length < 2) return res.json({ results: [] });
   const like = `%${q.replace(/[%_]/g, '')}%`;
   const rows = await db.all(
-    `SELECT id, name, email FROM users
+    `SELECT id, name, email, photo_version FROM users
      WHERE id <> ? AND (lower(name) LIKE ? OR lower(email) LIKE ?)
      ORDER BY CASE WHEN lower(email) = ? THEN 0 ELSE 1 END, lower(name) LIMIT 20`,
     [req.user.id, like, like, q]);
@@ -819,9 +878,9 @@ app.post('/api/community/friends/request', requireAuth, h(async (req, res) => {
   const me = req.user.id;
   let other = null;
   if (Number.isInteger(req.body.user_id)) {
-    other = await db.get('SELECT id, name, email FROM users WHERE id = ?', [req.body.user_id]);
+    other = await db.get('SELECT id, name, email, photo_version FROM users WHERE id = ?', [req.body.user_id]);
   } else if (req.body.email) {
-    other = await db.get('SELECT id, name, email FROM users WHERE email = ?',
+    other = await db.get('SELECT id, name, email, photo_version FROM users WHERE email = ?',
       [clean(req.body.email, 160).toLowerCase()]);
   }
   if (!other) return res.status(404).json({ error: 'Não encontrei ninguém com esse e-mail.' });
@@ -907,7 +966,7 @@ app.get('/api/community/friends/:id/shelf', requireAuth, h(async (req, res) => {
   if (!(await areFriends(req.user.id, friendId))) {
     return res.status(403).json({ error: 'Só amigos aceitos podem ver a estante.' });
   }
-  const friend = await db.get('SELECT id, name, email FROM users WHERE id = ?', [friendId]);
+  const friend = await db.get('SELECT id, name, email, photo_version FROM users WHERE id = ?', [friendId]);
   if (!friend) return res.status(404).json({ error: 'Pessoa não encontrada.' });
   const privacy = await privacyOf(friendId);
   const rows = await db.all('SELECT * FROM books WHERE user_id = ? ORDER BY id', [friendId]);
@@ -961,7 +1020,7 @@ app.get('/api/community/feed', requireAuth, h(async (req, res) => {
   const ids = friendRows.map((r) => r.friend_id);
   const placeholders = ids.map(() => '?').join(',');
   const events = await db.all(
-    `SELECT e.*, u.name AS user_name FROM activity_events e
+    `SELECT e.*, u.name AS user_name, u.photo_version AS user_photo_version FROM activity_events e
      JOIN users u ON u.id = e.user_id
      WHERE e.user_id IN (${placeholders})
      ORDER BY e.id DESC LIMIT 100`, ids);
@@ -976,6 +1035,7 @@ app.get('/api/community/feed', requireAuth, h(async (req, res) => {
     if (!allowed) continue;
     visible.push({
       id: e.id, type: e.type, user_id: e.user_id, user_name: e.user_name || 'Sem nome',
+      avatar_url: avatarUrl({ id: e.user_id, photo_version: e.user_photo_version }),
       book_title: e.book_title, book_authors: e.book_authors,
       cover_url: e.cover_url, rating: e.rating, created_at: e.created_at,
     });
@@ -988,6 +1048,9 @@ app.get('/api/health', (req, res) => res.json({ ok: true, db: db.kind }));
 
 // Erros inesperados viram 500 em JSON (sem derrubar o processo).
 app.use((err, req, res, next) => {
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Arquivo grande demais.' });
+  }
   console.error(err);
   if (!res.headersSent) res.status(500).json({ error: 'Erro interno. Tente de novo.' });
 });
