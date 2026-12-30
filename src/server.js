@@ -310,9 +310,124 @@ app.delete('/api/books/:id', requireAuth, h(async (req, res) => {
 }));
 
 // ---------- busca de livros (só português) ----------
-// Google Books primeiro (tem sinopse/preço); se a cota sem chave estourar,
-// cai para o Open Library filtrado em português. Nunca inventa dados.
+// Fonte principal: catálogos VTEX das livrarias brasileiras, filtrando
+// Idioma=Português — é a edição brasileira de verdade, com capa e preço.
+// Google Books/Open Library são só reserva e com filtro estrito: o
+// parâmetro de idioma deles NÃO basta (o Open Library devolve o título
+// original da obra quando existe alguma edição em português, e o Google
+// Books sem chave estoura a cota e caía nesse caminho). Nunca inventa dados.
+const normSearch = (s) => String(s || '').toLowerCase().normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+const SEARCH_STOP = new Set(['a', 'o', 'as', 'os', 'um', 'uma', 'de', 'da', 'do', 'das', 'dos',
+  'e', 'em', 'no', 'na', 'the', 'of', 'and', 'an']);
+const searchTokens = (q) => [...new Set(normSearch(q).split(' ')
+  .filter((w) => (w.length > 2 || /^\d+$/.test(w)) && !SEARCH_STOP.has(w)))];
+const specValue = (p, names) => {
+  for (const name of names) {
+    const v = Array.isArray(p[name]) ? p[name][0] : p[name];
+    if (v != null && String(v).trim() && String(v).trim().toLowerCase() !== 'null') return String(v).trim();
+  }
+  return '';
+};
+const titleCasePt = (s) => {
+  const small = new Set(['a', 'o', 'as', 'os', 'um', 'uma', 'de', 'da', 'do', 'das', 'dos', 'e', 'em', 'no', 'na', 'ao', 'à']);
+  return String(s || '').toLowerCase().split(/\s+/).map((w, i) => {
+    if (!w) return w;
+    if (i > 0 && small.has(w)) return w;
+    return w.split('-').map((part) => part
+      ? part[0].toUpperCase() + part.slice(1) : part).join('-');
+  }).join(' ');
+};
+const formatCatalogTitle = (title) => {
+  const raw = clean(title, 300);
+  const letters = raw.replace(/[^A-Za-zÀ-ÿ]/g, '');
+  const upper = letters.replace(/[^A-ZÀ-Þ]/g, '').length;
+  return letters && upper / letters.length > 0.7 ? titleCasePt(raw) : raw;
+};
+const formatCatalogAuthors = (authors) => String(authors || '').split('|')
+  .map((a) => a.trim()).filter(Boolean).map((a) => {
+    // Catálogo usa "SOBRENOME, Nome" ou tudo em maiúsculas.
+    const ordered = a.includes(',')
+      ? `${a.split(',').slice(1).join(',').trim()} ${a.split(',')[0].trim()}` : a;
+    return titleCasePt(ordered.replace(/([A-Za-zÀ-ÿ])\.(?=[A-Za-zÀ-ÿ]\.)/g, '$1. '))
+      .replace(/\b([A-Za-zÀ-ÿ])\b(?!\.)/g, '$1.');
+  }).join(', ');
+
+async function vtexSearchCatalog(host, storeName, q) {
+  const url = `https://${host}/api/catalog_system/pub/products/search?ft=` +
+    `${encodeURIComponent(q)}&_from=0&_to=49`;
+  const r = await fetch(url, { signal: AbortSignal.timeout(7000), headers: { accept: 'application/json' } });
+  if (!r.ok) return [];
+  const products = await r.json();
+  if (!Array.isArray(products)) return [];
+  const tokens = searchTokens(q);
+  const phrase = normSearch(q);
+  return products.flatMap((p, index) => {
+    // Só edição em português confirmada pelo catálogo (importado fica fora).
+    if (!/portug/.test(normSearch(specValue(p, ['Idioma'])))) return [];
+    const categories = Array.isArray(p.categories) ? p.categories : [];
+    if (categories.length && !categories.some((c) => normSearch(c).includes('livros'))) return [];
+    const rawAuthors = specValue(p, ['Autor']);
+    const title = formatCatalogTitle(p.productName);
+    if (!title || !rawAuthors) return [];
+    const authors = formatCatalogAuthors(rawAuthors);
+    const hayTitle = normSearch(title);
+    const hay = `${hayTitle} ${normSearch(authors)}`;
+    const matched = tokens.filter((t) => hay.includes(t)).length;
+    const coverage = tokens.length ? matched / tokens.length : 0;
+    // VTEX é generoso demais (traz livro sem relação no fim da lista):
+    // exige os termos da busca no título/autor.
+    if (tokens.length && coverage < (tokens.length <= 2 ? 1 : 0.6)) return [];
+    const item = p.items?.[0];
+    const offer = item?.sellers?.[0]?.commertialOffer;
+    const description = String(p.description || specValue(p, ['sinopse']) || '')
+      .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 4000);
+    const score = coverage * 10
+      + (hayTitle === phrase ? 6 : hayTitle.startsWith(phrase) ? 4 : hayTitle.includes(phrase) ? 3 : 0)
+      + tokens.filter((t) => hayTitle.includes(t)).length
+      + (storeName === 'Livrarias Curitiba' ? 0.5 : 0)
+      - index / 1000;
+    return [{
+      title,
+      authors,
+      description,
+      cover_url: item?.images?.[0]?.imageUrl || null,
+      subjects: [...new Set(categories.map((c) => c.split('/').filter(Boolean).pop()).filter(Boolean))].slice(0, 5),
+      price_cents: offer?.Price > 0 ? Math.round(offer.Price * 100) : null,
+      store_url: p.link || null,
+      pages: Number(specValue(p, ['Páginas', 'Paginas', 'Número de Páginas', 'Número de páginas'])) || null,
+      year: Number(specValue(p, ['Ano', 'Ano da Edição'])) || null,
+      store_name: storeName,
+      language: 'pt-BR',
+      _score: score,
+    }];
+  });
+}
+
 async function searchBooksPt(q) {
+  const catalogs = await Promise.allSettled([
+    vtexSearchCatalog('www.livrariascuritiba.com.br', 'Livrarias Curitiba', q),
+    vtexSearchCatalog('www.martinsfontespaulista.com.br', 'Martins Fontes', q),
+  ]);
+  const fromCatalogs = catalogs.flatMap((r) => (r.status === 'fulfilled' ? r.value : []));
+  if (fromCatalogs.length) {
+    // Mesma edição nas duas lojas: fica a mais relevante/barata.
+    const byEdition = new Map();
+    for (const book of fromCatalogs) {
+      const key = `${normSearch(book.title)}|${normSearch(book.authors).split(' ').pop()}`;
+      const prev = byEdition.get(key);
+      if (!prev || book._score > prev._score ||
+          (book._score === prev._score && (book.price_cents ?? Infinity) < (prev.price_cents ?? Infinity))) {
+        byEdition.set(key, book);
+      }
+    }
+    return [...byEdition.values()]
+      .sort((a, b) => b._score - a._score || (a.price_cents ?? Infinity) - (b.price_cents ?? Infinity))
+      .slice(0, 20)
+      .map(({ _score, ...book }) => book);
+  }
+  // Reserva 1: Google Books, só com idioma português EXPLÍCITO nos
+  // metadados (sem idioma declarado não entra — era outra porta pra inglês).
   const key = process.env.GOOGLE_BOOKS_API_KEY ? `&key=${process.env.GOOGLE_BOOKS_API_KEY}` : '';
   try {
     const r = await fetch('https://www.googleapis.com/books/v1/volumes?q=' +
@@ -321,7 +436,7 @@ async function searchBooksPt(q) {
     if (!r.ok) throw new Error(`Google Books ${r.status}`);
     const data = await r.json();
     const results = (data.items || [])
-      .filter((it) => (it.volumeInfo.language || 'pt').startsWith('pt'))
+      .filter((it) => String(it.volumeInfo.language || '').toLowerCase().startsWith('pt'))
       .map((it) => {
         const v = it.volumeInfo;
         return {
@@ -336,27 +451,36 @@ async function searchBooksPt(q) {
           pages: v.pageCount || null,
           year: v.publishedDate ? Number(String(v.publishedDate).slice(0, 4)) || null : null,
           store_name: 'Google Books',
+          language: 'pt-BR',
         };
-      });
+      })
+      .filter((b) => b.title && b.authors);
     if (results.length) return results;
   } catch { /* tenta o Open Library abaixo */ }
+  // Reserva 2: Open Library, só obras cuja ÚNICA língua é português.
+  // Com language=por ele devolve a obra (título original em inglês) se
+  // existir qualquer edição traduzida — era a origem dos resultados em inglês.
   const r = await fetch('https://openlibrary.org/search.json?q=' +
-    `${encodeURIComponent(q)}&language=por&limit=20&fields=title,author_name,cover_i,subject,number_of_pages_median,first_publish_year`,
+    `${encodeURIComponent(q)}&language=por&limit=20&fields=title,author_name,cover_i,subject,number_of_pages_median,first_publish_year,language`,
     { signal: AbortSignal.timeout(10000) });
   if (!r.ok) throw new Error(`Open Library ${r.status}`);
   const data = await r.json();
-  return (data.docs || []).map((d) => ({
-    title: d.title || '',
-    authors: (d.author_name || []).join(', '),
-    description: '',
-    cover_url: d.cover_i ? `https://covers.openlibrary.org/b/id/${d.cover_i}-M.jpg` : null,
-    subjects: (d.subject || []).slice(0, 5),
-    price_cents: null,
-    store_url: null,
-    pages: d.number_of_pages_median || null,
-    year: d.first_publish_year || null,
-    store_name: null,
-  }));
+  return (data.docs || [])
+    .filter((d) => Array.isArray(d.language) && d.language.length === 1 && d.language[0] === 'por')
+    .map((d) => ({
+      title: String(d.title || '').replace(/[^\p{L}\p{N}\s:;,.!?()'’\-–—]/gu, '').replace(/\s+/g, ' ').trim(),
+      authors: (d.author_name || []).join(', '),
+      description: '',
+      cover_url: d.cover_i ? `https://covers.openlibrary.org/b/id/${d.cover_i}-M.jpg` : null,
+      subjects: (d.subject || []).slice(0, 5),
+      price_cents: null,
+      store_url: null,
+      pages: d.number_of_pages_median || null,
+      year: d.first_publish_year || null,
+      store_name: null,
+      language: 'pt-BR',
+    }))
+    .filter((b) => b.title && b.authors);
 }
 
 app.get('/api/search', requireAuth, h(async (req, res) => {
