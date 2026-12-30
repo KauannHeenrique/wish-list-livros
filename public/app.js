@@ -700,15 +700,30 @@ function savedTag(r) {
   if (r.saved.reading === 'read') return 'Já lido';
   return 'Na lista';
 }
+// Apagar o texto da busca limpa os resultados na hora e volta à lista normal.
+// O contador invalida respostas atrasadas: se a pessoa limpar (ou buscar de
+// novo) enquanto uma busca está em andamento, a resposta antiga é ignorada.
+let searchSeq = 0;
+function clearSearch() {
+  searchSeq++;
+  $('#search-results').innerHTML = '';
+  $('#search-results').onclick = null;
+  const hint = $('#search-hint');
+  hint.textContent = '';
+  hint.hidden = true;
+  $('#search-btn').disabled = false;
+}
 async function doSearch() {
   const q = $('#search').value.trim();
-  if (!q) return;
+  if (!q) { clearSearch(); return; }
+  const seq = ++searchSeq;
   const hint = $('#search-hint');
   hint.hidden = false;
   hint.textContent = 'Buscando edições em português…';
   $('#search-btn').disabled = true;
   try {
     const { results } = await api(`/api/search?q=${encodeURIComponent(q)}`);
+    if (seq !== searchSeq) return; // limpou ou buscou outra coisa no caminho
     hint.textContent = results.length ? '' : 'Nada encontrado em português para essa busca.';
     hint.hidden = !hint.textContent;
     $('#search-results').innerHTML = results.map((r, i) => `
@@ -748,13 +763,17 @@ async function doSearch() {
       } catch (err) { toast(err.message); btn.disabled = false; }
     };
   } catch (err) {
+    if (seq !== searchSeq) return;
     hint.textContent = err.message;
     hint.hidden = false;
   } finally {
-    $('#search-btn').disabled = false;
+    if (seq === searchSeq) $('#search-btn').disabled = false;
   }
 }
 $('#search-form').addEventListener('submit', (e) => { e.preventDefault(); doSearch(); });
+const onSearchInput = () => { if (!$('#search').value.trim()) clearSearch(); };
+$('#search').addEventListener('input', onSearchInput);
+$('#search').addEventListener('search', onSearchInput); // "x" nativo do campo
 
 // ---------- importar por link ----------
 $('#link-form').addEventListener('submit', async (e) => {
@@ -1061,32 +1080,42 @@ function renderCommunity() {
   setCview(cview);
 }
 
-// busca de pessoas
+// busca de pessoas (mesma regra: apagar o texto limpa os resultados na hora)
 let peopleTimer = null;
+let peopleSeq = 0;
+function clearPeopleSearch() {
+  peopleSeq++; // ignora resposta atrasada de uma busca já limpa
+  $('#people-results').innerHTML = '';
+  const hint = $('#people-hint');
+  hint.textContent = '';
+  hint.hidden = true;
+}
 async function searchPeople() {
   const q = $('#people-q').value.trim();
   const hint = $('#people-hint');
-  if (q.length < 2) {
-    $('#people-results').innerHTML = '';
-    hint.hidden = true;
-    return;
-  }
+  if (q.length < 2) { clearPeopleSearch(); return; }
+  const seq = ++peopleSeq;
   try {
     const { results } = await api(`/api/community/search?q=${encodeURIComponent(q)}`);
+    if (seq !== peopleSeq) return;
     hint.textContent = results.length ? '' :
       'Ninguém encontrado. Confira o nome ou use o e-mail exato da conta.';
     hint.hidden = !hint.textContent;
     $('#people-results').innerHTML = results.map((p) => personCard(p)).join('');
   } catch (err) {
+    if (seq !== peopleSeq) return;
     hint.textContent = err.message;
     hint.hidden = false;
   }
 }
 $('#people-form').addEventListener('submit', (e) => { e.preventDefault(); searchPeople(); });
-$('#people-q').addEventListener('input', () => {
+const onPeopleInput = () => {
   clearTimeout(peopleTimer);
+  if ($('#people-q').value.trim().length < 2) { clearPeopleSearch(); return; }
   peopleTimer = setTimeout(searchPeople, 350);
-});
+};
+$('#people-q').addEventListener('input', onPeopleInput);
+$('#people-q').addEventListener('search', onPeopleInput); // "x" nativo do campo
 
 // ações sobre pessoas (delegação na seção inteira)
 $('#community').addEventListener('click', async (e) => {
