@@ -520,21 +520,6 @@ const STORES = [
   { name: 'Martins Fontes', search: (q) => `https://www.martinsfontespaulista.com.br/busca?termo=${encodeURIComponent(q)}` },
 ];
 
-async function livrariasCuritibaPrice(title) {
-  // API pública do catálogo VTEX da loja; retorna preço real ou null (nunca inventa).
-  const url = 'https://www.livrariascuritiba.com.br/api/catalog_system/pub/products/search?ft=' +
-    encodeURIComponent(title);
-  const r = await fetch(url, { signal: AbortSignal.timeout(6000), headers: { accept: 'application/json' } });
-  if (!r.ok) return null;
-  const products = await r.json();
-  const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-  const match = (Array.isArray(products) ? products : [])
-    .find((p) => norm(p.productName).includes(norm(title).slice(0, 24)));
-  const offer = match?.items?.[0]?.sellers?.[0]?.commertialOffer;
-  if (!offer || !(offer.Price > 0)) return null;
-  return { price_cents: Math.round(offer.Price * 100), url: match.link || null };
-}
-
 app.get('/api/prices', requireAuth, h(async (req, res) => {
   const title = clean(req.query.title, 300);
   const authors = clean(req.query.authors, 200);
@@ -542,17 +527,17 @@ app.get('/api/prices', requireAuth, h(async (req, res) => {
   const q = authors ? `${title} ${authors.split(',')[0]}` : title;
   const offers = STORES.map((s) => ({ store: s.name, url: s.search(q), price_cents: null }));
   try {
-    const mf = await vtexLookup('www.martinsfontespaulista.com.br', title).catch(() => null);
+    const mf = await vtexLookup('www.martinsfontespaulista.com.br', title, authors).catch(() => null);
     if (mf?.price_cents) {
       const row = offers.find((o) => o.store === 'Martins Fontes');
       row.price_cents = mf.price_cents;
       if (mf.store_url) row.url = mf.store_url;
     }
-    const lc = await livrariasCuritibaPrice(title);
-    if (lc) {
+    const lc = await vtexLookup('www.livrariascuritiba.com.br', title, authors).catch(() => null);
+    if (lc?.price_cents) {
       const row = offers.find((o) => o.store === 'Livrarias Curitiba');
       row.price_cents = lc.price_cents;
-      if (lc.url) row.url = lc.url;
+      if (lc.store_url) row.url = lc.store_url;
     }
   } catch { /* loja indisponível: fica só o link de busca */ }
   const priced = offers.filter((o) => o.price_cents != null);
@@ -590,7 +575,7 @@ async function brEdition(title, authors) {
   // Confirma a edição brasileira nos catálogos VTEX e devolve os dados dela.
   for (const host of ['www.livrariascuritiba.com.br', 'www.martinsfontespaulista.com.br']) {
     let found = null;
-    try { found = await vtexLookup(host, title); } catch { /* tenta a próxima loja */ }
+    try { found = await vtexLookup(host, title, authors); } catch { /* tenta a próxima loja */ }
     if (!found?.product_name) continue;
     // Catálogo brasileiro também vende importado: só vale Idioma português.
     if (!/portug/.test(normRec(found.language))) continue;
@@ -776,63 +761,166 @@ app.post('/api/recommendations/generate', requireAuth, h(async (req, res) => {
 const normTitle = (s) => String(s || '').toLowerCase().normalize('NFD')
   .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
 
-async function vtexLookup(host, title) {
-  const url = `https://${host}/api/catalog_system/pub/products/search?ft=` + encodeURIComponent(title);
+// Casamento estrito capa x livro: título E sobrenome do autor precisam
+// corresponder. O critério antigo era só sobreposição de palavras do
+// título (score >= 0,6, prefixo valia 2) sem conferir autor — foi assim
+// que "A Última Carta de Amor" (Jojo Moyes) ganhou a capa de "A Última
+// Carta" (Rebecca Yarros) e "Nas Montanhas da Loucura" (Lovecraft) a do
+// mangá do Gou Tanabe. Kit/box/coleção completa e volume diferente são
+// rejeitados; sem correspondência confirmada, vale a capa tipográfica.
+const COVER_STOP = new Set(['a', 'o', 'as', 'os', 'um', 'uma', 'de', 'da', 'do', 'das', 'dos',
+  'e', 'em', 'no', 'na', 'ao', 'the', 'of', 'and', 'an']);
+const COVER_EXTRA_OK = new Set(['edicao', 'especial', 'comemorativa', 'aniversario',
+  'colecionador', 'capa', 'dura', 'comum', 'brochura', 'alto', 'relevo', 'volume', 'vol',
+  'livro', 'parte', 'supreme', 'luxo', 'definitiva', 'revisada', 'ampliada', 'ilustrada',
+  'integral', 'ordem', 'arqueiros', 'outros', 'outras', 'contos', 'historias', 'sinistras',
+  'terror', 'misterio', 'suspense', 'colecao', 'nova', 'novo', 'texto', 'original']);
+const titleTokens = (s) => new Set(normTitle(s).split(' ')
+  .map((w) => (/^\d+$/.test(w) ? String(parseInt(w, 10)) : w))
+  .filter((w) => (w.length > 2 || /^\d+$/.test(w)) && !COVER_STOP.has(w)));
+
+function coverMatchScore(title, authors, productName, productAuthors) {
+  const book = titleTokens(title);
+  const prod = titleTokens(productName);
+  if (!book.size || !prod.size) return null;
+  // Kit/box/obra completa não é o livro avulso (e vice-versa).
+  for (const w of ['kit', 'box', 'completa', 'completo']) {
+    if (prod.has(w) && !book.has(w)) return null;
+  }
+  // Volume: número diferente é outro livro; produto numerado por volume
+  // para livro sem número também não confirma (ex.: "Vol. 8" de coleção).
+  const bookNums = [...book].filter((w) => /^\d+$/.test(w));
+  const prodNums = [...prod].filter((w) => /^\d+$/.test(w));
+  if (bookNums.length && prodNums.length && !bookNums.some((n) => prodNums.includes(n))) return null;
+  if (!bookNums.length && prodNums.length &&
+      /\b(vol|volume|livro|parte)\b/.test(normTitle(productName))) return null;
+  // Autor: com autor conhecido dos dois lados, sobrenome tem que bater.
+  const sn = surname(authors);
+  if (sn) {
+    const prodSurnames = String(productAuthors || '').split(/[|;]/)
+      .map((a) => surname(a.trim())).filter(Boolean);
+    if (!prodSurnames.includes(sn)) return null;
+  }
+  const matched = [...book].filter((w) => prod.has(w)).length;
+  const coverage = matched / book.size;
+  const authorWords = new Set(normTitle(`${authors || ''} ${productAuthors || ''}`).split(' '));
+  const extra = [...prod].filter((w) => !book.has(w) &&
+    !COVER_EXTRA_OK.has(w) && !authorWords.has(w) && !/^\d+$/.test(w));
+  const subset = extra.length === 0 && matched === prod.size;
+  if (coverage < 0.8 && !(subset && matched >= 2)) return null;
+  if (extra.length > 4) return null;
+  return coverage * 10 - extra.length * 0.7 +
+    (normTitle(title) === normTitle(productName) ? 3 : 0);
+}
+
+async function vtexLookup(host, title, authors = '', query = title) {
+  const url = `https://${host}/api/catalog_system/pub/products/search?ft=` +
+    `${encodeURIComponent(query)}&_from=0&_to=49`;
   const r = await fetch(url, { signal: AbortSignal.timeout(7000), headers: { accept: 'application/json' } });
-  if (!r.ok) return null;
+  if (!r.ok) throw new Error(`VTEX ${host} ${r.status}`);
   const products = await r.json();
   if (!Array.isArray(products) || !products.length) return null;
-  const nt = normTitle(title);
-  const score = (p) => {
-    const np = normTitle(p.productName);
-    if (np === nt) return 3;
-    if (np.startsWith(nt) || nt.startsWith(np)) return 2;
-    const words = nt.split(' ').filter((w) => w.length > 2);
-    return words.filter((w) => np.includes(w)).length / Math.max(words.length, 1);
-  };
-  const langOf = (p) => String((Array.isArray(p.Idioma) ? p.Idioma[0] : p.Idioma) || '');
-  const pt = products.filter((p) => /portug/i.test(langOf(p)));
-  const pool = pt.length ? pt : products;
-  const best = pool.map((p) => [score(p), p]).sort((a, b) => b[0] - a[0])[0];
-  if (!best || best[0] < 0.6) return null;
+  const langOf = (p) => specValue(p, ['Idioma']);
+  const authorsOf = (p) => (Array.isArray(p.Autor) ? p.Autor : [p.Autor])
+    .filter(Boolean).join(' | ');
+  const candidates = products.flatMap((p) => {
+    // Só edição em português confirmada (catálogo também vende importado).
+    if (!/portug/.test(normTitle(langOf(p)))) return [];
+    const categories = Array.isArray(p.categories) ? p.categories : [];
+    if (categories.length && !categories.some((c) => normTitle(c).includes('livros'))) return [];
+    if (categories.some((c) => /manga|quadrinhos|graphic/.test(normTitle(c)))) return [];
+    let score = coverMatchScore(title, authors, p.productName, authorsOf(p));
+    if (score == null) return [];
+    if (/portugal/.test(normTitle(langOf(p)))) score -= 2; // prefere edição brasileira
+    return [[score, p]];
+  });
+  const best = candidates.sort((a, b) => b[0] - a[0])[0];
+  if (!best) return null;
   const prod = best[1];
   const item = prod.items?.[0];
   const offer = item?.sellers?.[0]?.commertialOffer;
-  const spec = (name) => {
-    const v = prod[name] || prod.allSpecifications?.includes(name) ? prod[name] : null;
-    return Array.isArray(v) ? v[0] : v;
-  };
   return {
     product_name: prod.productName || '',
     language: langOf(prod),
     cover_url: item?.images?.[0]?.imageUrl || null,
-    description: String(prod.description || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 4000),
+    description: String(prod.description || specValue(prod, ['sinopse']) || '')
+      .replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 4000),
     price_cents: offer?.Price > 0 ? Math.round(offer.Price * 100) : null,
     store_url: prod.link || null,
-    pages: Number(spec('Páginas') || spec('Paginas')) || null,
-    year: Number(spec('Ano')) || null,
-    authors: spec('Autor') || '',
+    pages: Number(specValue(prod, ['Páginas', 'Paginas', 'Número de Páginas'])) || null,
+    year: Number(specValue(prod, ['Ano', 'Ano da Edição'])) || null,
+    authors: authorsOf(prod),
+    _score: best[0],
   };
+}
+
+
+// Busca nos dois catálogos tentando variantes do termo ("O Herdeiro
+// Roubado (Vol. 1)" não acha nada; "O Herdeiro Roubado" acha) — o
+// casamento continua sendo contra o título completo + autor.
+async function catalogLookup(book) {
+  const terms = [...new Set([
+    book.title,
+    book.title.replace(/\(.*?\)/g, ' ').replace(/\s+/g, ' ').trim(),
+    book.title.split(/[—–-]/)[0].trim(),
+  ].filter(Boolean))];
+  let responded = false;
+  for (const term of terms) {
+    const settled = await Promise.allSettled([
+      vtexLookup('www.livrariascuritiba.com.br', book.title, book.authors, term),
+      vtexLookup('www.martinsfontespaulista.com.br', book.title, book.authors, term),
+    ]);
+    if (settled.some((r) => r.status === 'fulfilled')) responded = true;
+    const hits = settled.flatMap((r) => (r.status === 'fulfilled' && r.value ? [r.value] : []))
+      .sort((a, b) => b._score - a._score);
+    if (hits.length) return { hits, responded };
+  }
+  return { hits: [], responded };
+}
+
+// Acha a capa certa do livro (título + autor confirmados). Lança erro se
+// nenhuma fonte respondeu — assim a revalidação não apaga capa por falha
+// de rede; sem correspondência confirmada devolve null (capa tipográfica).
+async function findCorrectCover(book) {
+  const { hits, responded: catalogResponded } = await catalogLookup(book);
+  const found = hits.find((hit) => hit.cover_url);
+  if (found) return { cover_url: found.cover_url, product_name: found.product_name, source: 'livraria' };
+  let responded = catalogResponded;
+  try {
+    const results = await searchBooksPt(
+      book.authors ? `${book.title} ${book.authors.split(',')[0]}` : book.title);
+    responded = true;
+    const hit = results
+      .map((r) => [coverMatchScore(book.title, book.authors, r.title, r.authors), r])
+      .filter(([score, r]) => score != null && r.cover_url)
+      .sort((a, b) => b[0] - a[0])[0];
+    if (hit) return { cover_url: hit[1].cover_url, product_name: hit[1].title, source: 'busca' };
+  } catch { /* reserva indisponível */ }
+  if (!responded) throw new Error('catálogos indisponíveis');
+  return null;
 }
 
 async function enrichBook(book) {
   const needs = {};
   if (!book.cover_url || !book.description || !book.pages || !book.year) {
     let found = null;
-    try { found = await vtexLookup('www.livrariascuritiba.com.br', book.title); } catch { /* segue */ }
-    if (!found?.cover_url) {
-      try {
-        const alt = await vtexLookup('www.martinsfontespaulista.com.br', book.title);
-        if (alt) found = { ...alt, ...Object.fromEntries(Object.entries(found || {}).filter(([, v]) => v)) };
-      } catch { /* segue */ }
+    const { hits } = await catalogLookup(book);
+    // Mescla as duas lojas preferindo a correspondência mais forte.
+    for (const hit of hits) {
+      found = found || {};
+      for (const [k, v] of Object.entries(hit)) if (v && !found[k]) found[k] = v;
     }
     if (!found?.cover_url || !found?.description) {
       try {
         const results = await searchBooksPt(book.authors ? `${book.title} ${book.authors.split(',')[0]}` : book.title);
-        const nt = normTitle(book.title);
-        const hit = results.find((r) => normTitle(r.title) === nt) ||
-          results.find((r) => normTitle(r.title).startsWith(nt.slice(0, 20)));
-        if (hit) found = { ...hit, ...Object.fromEntries(Object.entries(found || {}).filter(([, v]) => v)) };
+        const hit = results
+          .map((r) => [coverMatchScore(book.title, book.authors, r.title, r.authors), r])
+          .filter(([score]) => score != null)
+          .sort((a, b) => b[0] - a[0])[0]?.[1];
+        if (hit) {
+          found = found || {};
+          for (const [k, v] of Object.entries(hit)) if (v && !found[k]) found[k] = v;
+        }
       } catch { /* sem fonte: mantém capa tipográfica */ }
     }
     if (found) {
@@ -841,7 +929,7 @@ async function enrichBook(book) {
       if (!book.pages && found.pages) needs.pages = found.pages;
       if (!book.year && found.year) needs.year = found.year;
       if (!book.store_url && found.store_url) needs.store_url = found.store_url;
-      if (!book.authors && found.authors) needs.authors = clean(found.authors, 300);
+      if (!book.authors && found.authors) needs.authors = clean(formatCatalogAuthors(found.authors), 300);
     }
   }
   const keys = Object.keys(needs);
@@ -866,6 +954,50 @@ app.post('/api/books/enrich', requireAuth, h(async (req, res) => {
   }));
   const books = await db.all('SELECT * FROM books WHERE user_id = ? ORDER BY id', [req.user.id]);
   res.json({ enriched, checked: rows.length, books: books.map(bookOut) });
+}));
+
+// Revalida TODAS as capas já salvas: troca a que não corresponde ao livro
+// (título + autor) pela capa confirmada; sem correspondência confirmada,
+// remove a capa e volta a tipográfica. Não mexe em livro, posse, leitura
+// nem avaliação — só em cover_url. Falha de rede mantém a capa atual.
+app.post('/api/books/revalidate-covers', requireAuth, h(async (req, res) => {
+  const rows = await db.all(
+    'SELECT * FROM books WHERE user_id = ? ORDER BY id LIMIT 500', [req.user.id]);
+  const summary = { checked: rows.length, kept: 0, filled: 0, replaced: 0, removed: 0, errors: 0 };
+  const details = [];
+  const queue = [...rows];
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    while (queue.length) {
+      const book = queue.shift();
+      let found;
+      try {
+        found = await findCorrectCover(book);
+      } catch {
+        summary.errors++; summary.kept++;
+        continue;
+      }
+      if (found?.cover_url) {
+        if (!book.cover_url) {
+          await db.run('UPDATE books SET cover_url = ? WHERE id = ? AND user_id = ?',
+            [found.cover_url, book.id, req.user.id]);
+          summary.filled++;
+          details.push({ title: book.title, action: 'filled', product: found.product_name });
+        } else if (book.cover_url !== found.cover_url) {
+          await db.run('UPDATE books SET cover_url = ? WHERE id = ? AND user_id = ?',
+            [found.cover_url, book.id, req.user.id]);
+          summary.replaced++;
+          details.push({ title: book.title, action: 'replaced', product: found.product_name });
+        } else summary.kept++;
+      } else if (book.cover_url) {
+        await db.run('UPDATE books SET cover_url = NULL WHERE id = ? AND user_id = ?',
+          [book.id, req.user.id]);
+        summary.removed++;
+        details.push({ title: book.title, action: 'removed', product: null });
+      } else summary.kept++;
+    }
+  }));
+  const books = await db.all('SELECT * FROM books WHERE user_id = ? ORDER BY id', [req.user.id]);
+  res.json({ ...summary, details, books: books.map(bookOut) });
 }));
 
 // ---------- importar por link de loja ----------
