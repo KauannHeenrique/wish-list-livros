@@ -61,6 +61,11 @@ db.exec(`
   const cols = db.prepare('PRAGMA table_info(books)').all().map((c) => c.name);
   if (!cols.includes('pages')) db.exec('ALTER TABLE books ADD COLUMN pages INTEGER');
   if (!cols.includes('year')) db.exec('ALTER TABLE books ADD COLUMN year INTEGER');
+  if (!cols.includes('priority')) db.exec("ALTER TABLE books ADD COLUMN priority TEXT CHECK (priority IN ('high','medium','low'))");
+  if (!cols.includes('current_page')) db.exec('ALTER TABLE books ADD COLUMN current_page INTEGER');
+  if (!cols.includes('store_name')) db.exec('ALTER TABLE books ADD COLUMN store_name TEXT');
+  const rcols = db.prepare('PRAGMA table_info(recommendations)').all().map((c) => c.name);
+  if (!rcols.includes('description')) db.exec("ALTER TABLE recommendations ADD COLUMN description TEXT NOT NULL DEFAULT ''");
 }
 
 // ---------- senhas e sessões ----------
@@ -169,13 +174,22 @@ app.post('/api/books', requireAuth, (req, res) => {
   const dup = db.prepare('SELECT id FROM books WHERE user_id = ? AND lower(title) = lower(?)')
     .get(req.user.id, title);
   if (dup) return res.status(409).json({ error: 'Esse livro já está na sua lista.', id: dup.id });
+  const priority = ['high', 'medium', 'low'].includes(req.body.priority) ? req.body.priority : null;
+  const rating = Number.isInteger(req.body.rating) && req.body.rating >= 1 && req.body.rating <= 5 ? req.body.rating : null;
   const info = db.prepare(
     `INSERT INTO books (user_id, title, authors, price_cents, cover_url, description,
-       possession, reading, store_url, subjects) VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
+       possession, reading, rating, review, store_url, subjects, pages, year, priority, current_page, store_name)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
     req.user.id, title, clean(req.body.authors, 300), price,
     clean(req.body.cover_url, 1000) || null, clean(req.body.description, 4000),
-    possession, reading, clean(req.body.store_url, 1000) || null,
-    JSON.stringify(Array.isArray(req.body.subjects) ? req.body.subjects.slice(0, 10) : []));
+    possession, reading, rating, clean(req.body.review, 4000),
+    clean(req.body.store_url, 1000) || null,
+    JSON.stringify(Array.isArray(req.body.subjects) ? req.body.subjects.slice(0, 10) : []),
+    Number.isInteger(req.body.pages) ? req.body.pages : null,
+    Number.isInteger(req.body.year) ? req.body.year : null,
+    priority,
+    Number.isInteger(req.body.current_page) ? req.body.current_page : null,
+    clean(req.body.store_name, 120) || null);
   const book = db.prepare('SELECT * FROM books WHERE id = ?').get(Number(info.lastInsertRowid));
   res.status(201).json({ book: bookOut(book) });
 });
@@ -197,8 +211,8 @@ app.post('/api/books/import', requireAuth, express.json({ limit: '5mb' }), (req,
       .map((b) => `${norm(b.title)}|${norm(b.authors)}`));
   const insert = db.prepare(
     `INSERT INTO books (user_id, title, authors, price_cents, cover_url, description,
-       possession, reading, rating, review, store_url, subjects, pages, year)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+       possession, reading, rating, review, store_url, subjects, pages, year, priority, store_name)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   let imported = 0; let skipped = 0;
   db.exec('BEGIN');
   try {
@@ -219,7 +233,9 @@ app.post('/api/books/import', requireAuth, express.json({ limit: '5mb' }), (req,
         clean(raw.review, 4000), clean(raw.storeUrl ?? raw.store_url, 1000) || null,
         JSON.stringify(Array.isArray(raw.subjects) ? raw.subjects.slice(0, 10) : []),
         Number.isInteger(raw.pages) ? raw.pages : null,
-        Number.isInteger(raw.year) ? raw.year : null);
+        Number.isInteger(raw.year) ? raw.year : null,
+        ['high', 'medium', 'low'].includes(raw.priority) ? raw.priority : null,
+        clean(raw.storeName ?? raw.store_name, 120) || null);
       existing.add(`${norm(title)}|${norm(authors)}`);
       imported++;
     }
@@ -244,6 +260,10 @@ app.patch('/api/books/:id', requireAuth, (req, res) => {
   if (typeof req.body.review === 'string') fields.review = clean(req.body.review, 4000);
   if (typeof req.body.description === 'string') fields.description = clean(req.body.description, 4000);
   if (Number.isInteger(req.body.price_cents) || req.body.price_cents === null) fields.price_cents = req.body.price_cents;
+  if (req.body.priority === null || ['high', 'medium', 'low'].includes(req.body.priority)) fields.priority = req.body.priority;
+  if (Number.isInteger(req.body.current_page) || req.body.current_page === null) fields.current_page = req.body.current_page;
+  if (typeof req.body.title === 'string' && clean(req.body.title, 300)) fields.title = clean(req.body.title, 300);
+  if (typeof req.body.authors === 'string') fields.authors = clean(req.body.authors, 300);
   const keys = Object.keys(fields);
   if (keys.length) {
     db.prepare(`UPDATE books SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`)
@@ -283,12 +303,15 @@ async function searchBooksPt(q) {
           price_cents: it.saleInfo?.listPrice?.currencyCode === 'BRL'
             ? Math.round(it.saleInfo.listPrice.amount * 100) : null,
           store_url: it.saleInfo?.buyLink || v.infoLink || null,
+          pages: v.pageCount || null,
+          year: v.publishedDate ? Number(String(v.publishedDate).slice(0, 4)) || null : null,
+          store_name: 'Google Books',
         };
       });
     if (results.length) return results;
   } catch { /* tenta o Open Library abaixo */ }
   const r = await fetch('https://openlibrary.org/search.json?q=' +
-    `${encodeURIComponent(q)}&language=por&limit=20&fields=title,author_name,cover_i,subject`,
+    `${encodeURIComponent(q)}&language=por&limit=20&fields=title,author_name,cover_i,subject,number_of_pages_median,first_publish_year`,
     { signal: AbortSignal.timeout(10000) });
   if (!r.ok) throw new Error(`Open Library ${r.status}`);
   const data = await r.json();
@@ -300,6 +323,9 @@ async function searchBooksPt(q) {
     subjects: (d.subject || []).slice(0, 5),
     price_cents: null,
     store_url: null,
+    pages: d.number_of_pages_median || null,
+    year: d.first_publish_year || null,
+    store_name: null,
   }));
 }
 
@@ -328,6 +354,7 @@ const STORES = [
   { name: 'Magazine Luiza', search: (q) => `https://www.magazineluiza.com.br/busca/${encodeURIComponent(q)}/` },
   { name: 'Estante Virtual', search: (q) => `https://www.estantevirtual.com.br/busca?q=${encodeURIComponent(q)}` },
   { name: 'Americanas', search: (q) => `https://www.americanas.com.br/busca/${encodeURIComponent(q)}` },
+  { name: 'Martins Fontes', search: (q) => `https://www.martinsfontespaulista.com.br/busca?termo=${encodeURIComponent(q)}` },
 ];
 
 async function livrariasCuritibaPrice(title) {
@@ -352,6 +379,12 @@ app.get('/api/prices', requireAuth, async (req, res) => {
   const q = authors ? `${title} ${authors.split(',')[0]}` : title;
   const offers = STORES.map((s) => ({ store: s.name, url: s.search(q), price_cents: null }));
   try {
+    const mf = await vtexLookup('www.martinsfontespaulista.com.br', title).catch(() => null);
+    if (mf?.price_cents) {
+      const row = offers.find((o) => o.store === 'Martins Fontes');
+      row.price_cents = mf.price_cents;
+      if (mf.store_url) row.url = mf.store_url;
+    }
     const lc = await livrariasCuritibaPrice(title);
     if (lc) {
       const row = offers.find((o) => o.store === 'Livrarias Curitiba');
@@ -443,13 +476,168 @@ app.post('/api/recommendations/generate', requireAuth, async (req, res) => {
     return true;
   }).slice(0, 6);
   const insert = db.prepare(
-    'INSERT INTO recommendations (user_id, title, authors, reason, cover_url) VALUES (?,?,?,?,?)');
+    'INSERT INTO recommendations (user_id, title, authors, reason, cover_url, description) VALUES (?,?,?,?,?,?)');
   for (const g of fresh) {
-    insert.run(req.user.id, clean(g.title, 300), clean(g.authors, 300), clean(g.reason, 500), g.cover_url || null);
+    insert.run(req.user.id, clean(g.title, 300), clean(g.authors, 300), clean(g.reason, 500), g.cover_url || null, clean(g.description, 4000));
   }
   const rows = db.prepare(
     'SELECT * FROM recommendations WHERE user_id = ? AND dismissed = 0 ORDER BY id DESC').all(req.user.id);
   res.json({ recommendations: rows, generated: fresh.length });
+});
+
+
+// ---------- capas/sinopses automáticas (backfill) ----------
+const normTitle = (s) => String(s || '').toLowerCase().normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+
+async function vtexLookup(host, title) {
+  const url = `https://${host}/api/catalog_system/pub/products/search?ft=` + encodeURIComponent(title);
+  const r = await fetch(url, { signal: AbortSignal.timeout(7000), headers: { accept: 'application/json' } });
+  if (!r.ok) return null;
+  const products = await r.json();
+  if (!Array.isArray(products) || !products.length) return null;
+  const nt = normTitle(title);
+  const score = (p) => {
+    const np = normTitle(p.productName);
+    if (np === nt) return 3;
+    if (np.startsWith(nt) || nt.startsWith(np)) return 2;
+    const words = nt.split(' ').filter((w) => w.length > 2);
+    return words.filter((w) => np.includes(w)).length / Math.max(words.length, 1);
+  };
+  const best = products.map((p) => [score(p), p]).sort((a, b) => b[0] - a[0])[0];
+  if (!best || best[0] < 0.6) return null;
+  const prod = best[1];
+  const item = prod.items?.[0];
+  const offer = item?.sellers?.[0]?.commertialOffer;
+  const spec = (name) => {
+    const v = prod[name] || prod.allSpecifications?.includes(name) ? prod[name] : null;
+    return Array.isArray(v) ? v[0] : v;
+  };
+  return {
+    cover_url: item?.images?.[0]?.imageUrl || null,
+    description: String(prod.description || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 4000),
+    price_cents: offer?.Price > 0 ? Math.round(offer.Price * 100) : null,
+    store_url: prod.link || null,
+    pages: Number(spec('Páginas') || spec('Paginas')) || null,
+    year: Number(spec('Ano')) || null,
+    authors: spec('Autor') || '',
+  };
+}
+
+async function enrichBook(book) {
+  const needs = {};
+  if (!book.cover_url || !book.description || !book.pages || !book.year) {
+    let found = null;
+    try { found = await vtexLookup('www.livrariascuritiba.com.br', book.title); } catch { /* segue */ }
+    if (!found?.cover_url) {
+      try {
+        const alt = await vtexLookup('www.martinsfontespaulista.com.br', book.title);
+        if (alt) found = { ...alt, ...Object.fromEntries(Object.entries(found || {}).filter(([, v]) => v)) };
+      } catch { /* segue */ }
+    }
+    if (!found?.cover_url || !found?.description) {
+      try {
+        const results = await searchBooksPt(book.authors ? `${book.title} ${book.authors.split(',')[0]}` : book.title);
+        const nt = normTitle(book.title);
+        const hit = results.find((r) => normTitle(r.title) === nt) ||
+          results.find((r) => normTitle(r.title).startsWith(nt.slice(0, 20)));
+        if (hit) found = { ...hit, ...Object.fromEntries(Object.entries(found || {}).filter(([, v]) => v)) };
+      } catch { /* sem fonte: mantém capa tipográfica */ }
+    }
+    if (found) {
+      if (!book.cover_url && found.cover_url) needs.cover_url = found.cover_url;
+      if (!book.description && found.description) needs.description = clean(found.description, 4000);
+      if (!book.pages && found.pages) needs.pages = found.pages;
+      if (!book.year && found.year) needs.year = found.year;
+      if (!book.store_url && found.store_url) needs.store_url = found.store_url;
+      if (!book.authors && found.authors) needs.authors = clean(found.authors, 300);
+    }
+  }
+  const keys = Object.keys(needs);
+  if (keys.length) {
+    db.prepare(`UPDATE books SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`)
+      .run(...keys.map((k) => needs[k]), book.id);
+  }
+  return keys.length > 0;
+}
+
+app.post('/api/books/enrich', requireAuth, async (req, res) => {
+  const rows = db.prepare(
+    `SELECT * FROM books WHERE user_id = ? AND (cover_url IS NULL OR cover_url = '' OR description = '')
+     ORDER BY id LIMIT 60`).all(req.user.id);
+  let enriched = 0;
+  const queue = [...rows];
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    while (queue.length) {
+      const book = queue.shift();
+      try { if (await enrichBook(book)) enriched++; } catch { /* tenta o próximo */ }
+    }
+  }));
+  const books = db.prepare('SELECT * FROM books WHERE user_id = ? ORDER BY id').all(req.user.id);
+  res.json({ enriched, checked: rows.length, books: books.map(bookOut) });
+});
+
+// ---------- importar por link de loja ----------
+app.post('/api/books/import-link', requireAuth, async (req, res) => {
+  const url = clean(req.body.url, 1000);
+  let parsed;
+  try { parsed = new URL(url); } catch { return res.status(400).json({ error: 'Link inválido.' }); }
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    return res.status(400).json({ error: 'Link inválido.' });
+  }
+  const storeName = parsed.hostname.replace(/^www\./, '');
+  let title = ''; let authors = ''; let cover = null; let description = ''; let price = null;
+  // Livrarias Curitiba / Martins Fontes: catálogo VTEX pelo slug do produto
+  const vtexHosts = { 'livrariascuritiba.com.br': 'www.livrariascuritiba.com.br',
+    'martinsfontespaulista.com.br': 'www.martinsfontespaulista.com.br' };
+  const slug = parsed.pathname.split('/').filter(Boolean)[0] || '';
+  const slugTitle = slug.replace(/-lv\d+$/i, '').replace(/-\d+$/, '').replace(/-/g, ' ');
+  if (vtexHosts[storeName] && slugTitle) {
+    try {
+      const found = await vtexLookup(vtexHosts[storeName], slugTitle);
+      if (found) {
+        title = slugTitle.replace(/\b\w/g, (c) => c.toUpperCase());
+        cover = found.cover_url; description = found.description;
+        price = found.price_cents; authors = found.authors || '';
+      }
+    } catch { /* tenta ler a página */ }
+  }
+  if (!title) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(9000),
+        headers: { 'user-agent': 'Mozilla/5.0 (compatible; WishListLivros/1.0)' } });
+      if (!r.ok) throw new Error(String(r.status));
+      const html = (await r.text()).slice(0, 600000);
+      const meta = (prop) => {
+        const m = html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${prop}["'][^>]+content=["']([^"']+)["']`, 'i')) ||
+          html.match(new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${prop}["']`, 'i'));
+        return m ? m[1].replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&quot;/g, '"') : '';
+      };
+      title = meta('og:title') || (html.match(/<title>([^<]+)<\/title>/i)?.[1] || '').trim();
+      title = title.split(/\s*[|–—-]\s*(Amazon|Livrarias Curitiba|Mercado Livre|Magazine Luiza|Estante Virtual|Americanas).*$/i)[0].trim();
+      cover = meta('og:image') || null;
+      description = meta('og:description') || meta('description');
+      authors = meta('book:author') || meta('author');
+      const priceMatch = html.match(/"price"\s*:\s*"?(\d+(?:[.,]\d{2})?)"?/) ||
+        html.match(/R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2})/);
+      if (priceMatch) price = Math.round(parseFloat(priceMatch[1].replace(/\./g, '').replace(',', '.')) * 100) || null;
+    } catch {
+      return res.status(502).json({ error: 'Não consegui ler esse link (a loja pode bloquear leitura automática). Tente buscar pelo título ou adicionar manualmente.' });
+    }
+  }
+  if (!title) return res.status(422).json({ error: 'Não encontrei o título do livro nesse link.' });
+  const dup = db.prepare('SELECT id FROM books WHERE user_id = ? AND lower(title) = lower(?)')
+    .get(req.user.id, title);
+  if (dup) return res.status(409).json({ error: 'Esse livro já está na sua lista.', id: dup.id });
+  const info = db.prepare(
+    `INSERT INTO books (user_id, title, authors, price_cents, cover_url, description,
+       possession, reading, store_url, store_name) VALUES (?,?,?,?,?,?,'want','unread',?,?)`).run(
+    req.user.id, clean(title, 300), clean(authors, 300), price, cover,
+    clean(description, 4000), url, storeName);
+  let book = db.prepare('SELECT * FROM books WHERE id = ?').get(Number(info.lastInsertRowid));
+  try { await enrichBook(book); } catch { /* capa tipográfica resolve */ }
+  book = db.prepare('SELECT * FROM books WHERE id = ?').get(book.id);
+  res.status(201).json({ book: bookOut(book) });
 });
 
 app.get('/api/health', (req, res) => res.json({ ok: true }));
