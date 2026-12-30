@@ -13,7 +13,12 @@ e-mail e senha e tem a lista isolada das outras.
 - Visual idêntico ao app do Muse: tema verde-escuro `#1d4d3b` sobre
   `#eef2ef`, títulos em Lora, hero com total/contadores por aba, 4 abas com
   ícones e badges, cards em lista vertical, modo claro/escuro.
-- **Importar**: botão no topo (logado) aceita um arquivo JSON exportado
+- **Menu da conta**: tocar no avatar/nome no topo abre um menu com foto de
+  perfil, importar, privacidade, tema claro/escuro e sair. A foto é
+  redimensionada no aparelho (~256px JPEG) e guardada no banco, então
+  aparece no topo e na Comunidade (busca, pedidos, amigos, feed e
+  estante) sem sumir em deploy; sem foto, vale a inicial do nome.
+- **Importar**: no menu da conta, aceita um arquivo JSON exportado
   (`{ "books": [...] }`) e insere os livros na sua conta sem duplicar
   (título+autor), preservando posse, leitura, nota, resenha, preço,
   sinopse e link.
@@ -118,7 +123,7 @@ Veja `.env.example`. Resumo:
    site cria as tabelas no Neon automaticamente. Confira em
    `/api/health`: deve responder `{"ok":true,"db":"postgres"}`.
 6. Como o banco começa vazio, crie sua conta de novo no site e reimporte
-   o JSON dos livros pelo botão **Importar**. Daí em diante, deploy
+   o JSON dos livros pelo **Importar** no menu da conta. Daí em diante, deploy
    nenhum apaga mais nada.
 
 ### VPS (ex.: Ubuntu com Node instalado)
