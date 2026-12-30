@@ -1,7 +1,7 @@
 # Meu Acervo Virtual
 
 Site independente (sem Muse) para organizar seus livros: **A comprar**,
-**Tenho**, **Lidos** e **Sugestões**. Cada pessoa cria a própria conta com
+**Tenho**, **Lidos**, **Sugestões** e **Comunidade**. Cada pessoa cria a própria conta com
 e-mail e senha e tem a lista isolada das outras.
 
 - Posse (a comprar / tenho / não tenho) e leitura (não li / lendo / lido)
@@ -23,6 +23,14 @@ e-mail e senha e tem a lista isolada das outras.
 - Importar por link de loja, adicionar manualmente, prioridade e
   ordenação (Prioridade/Mais recentes/Menor preço/Título); capas e sinopses
   que faltam são buscadas automaticamente ao importar/adicionar.
+- **Comunidade**: adicione amigos pelo nome ou e-mail (a outra pessoa
+  precisa aceitar) e veja a estante um do outro **somente leitura** —
+  desejos, livros que tem, lendo agora, lidos com notas e resenhas —
+  ótimo para não repetir presente. Cada um escolhe na aba Privacidade o
+  que os amigos veem (desejos/tenho/lendo/lidos), e o feed de Atividade
+  mostra o que os amigos começaram/terminaram de ler, avaliaram e
+  colocaram na lista de desejos. Ninguém mexe nos livros de ninguém: o
+  servidor só aceita escrita nos dados do próprio usuário logado.
 - Comparador: Amazon, Livrarias Curitiba, Mercado Livre, Magazine Luiza,
   Estante Virtual e Americanas, com link de cada loja e selo de "mais em
   conta" quando há preço real (Livrarias Curitiba e Martins Fontes retornam preço via
