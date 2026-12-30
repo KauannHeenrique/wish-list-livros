@@ -238,6 +238,18 @@ async function main() {
     assert(appJs.includes("$('#people-q').addEventListener('input', onPeopleInput)") &&
       appJs.includes('function clearPeopleSearch()'),
       'busca: limpar o campo apaga resultados de pessoas');
+    // busca de livros só em português: catálogo VTEX com Idioma=Português
+    // como fonte principal; Google só com idioma explícito e Open Library
+    // só obra cuja única língua é português (título original não entra)
+    const serverJs = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
+    assert(serverJs.includes("vtexSearchCatalog('www.livrariascuritiba.com.br'") &&
+      serverJs.includes("specValue(p, ['Idioma'])"),
+      'busca: catálogo brasileiro filtrando Idioma=Português');
+    assert(serverJs.includes("String(it.volumeInfo.language || '').toLowerCase().startsWith('pt')") &&
+      !serverJs.includes("it.volumeInfo.language || 'pt'"),
+      'busca: Google Books só com idioma português explícito');
+    assert(serverJs.includes("d.language.length === 1 && d.language[0] === 'por'"),
+      'busca: Open Library só obra exclusivamente em português');
     // Comprei: move na hora para Tenho (otimista) e avisa se o servidor falhar
     assert(appJs.includes("patchBook(book.id, { possession: 'owned' }, { optimistic: true })") &&
       appJs.includes('foi para a aba Tenho') &&
