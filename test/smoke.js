@@ -58,6 +58,15 @@ async function main() {
 
     r = await ana('POST', '/api/books', { title: 'Livro Emprestado', authors: 'Alguém', possession: 'none', reading: 'read', rating: null });
     assert(r.status === 201, 'adicionar lido sem ter o livro');
+    const emprestadoId = r.data.book.id;
+    assert(r.data.book.possession === 'none' && r.data.book.reading === 'read',
+      'lido sem ter: posse none e leitura read coexistem');
+    r = await ana('PATCH', `/api/books/${emprestadoId}`, { possession: 'want' });
+    assert(r.data.book.possession === 'want' && r.data.book.reading === 'read',
+      'lido sem ter entra em A comprar sem perder o Já lido');
+    r = await ana('PATCH', `/api/books/${emprestadoId}`, { possession: 'none' });
+    assert(r.data.book.possession === 'none' && r.data.book.reading === 'read',
+      'corrigir posse para não tenho preserva a leitura');
 
     r = await beto('POST', '/api/register', { name: 'Beto', email: 'beto@exemplo.com', password: 'senha-forte-2' });
     assert(r.status === 201, 'cadastro do Beto');
@@ -256,6 +265,18 @@ async function main() {
       'busca: Google Books só com idioma português explícito');
     assert(serverJs.includes("d.language.length === 1 && d.language[0] === 'por'"),
       'busca: Open Library só obra exclusivamente em português');
+    // busca: posse e leitura independentes — lido sem ter NUNCA é
+    // "Você já tem" (só possession owned); desejos é "Na sua lista";
+    // selo recalculado da lista atual (cache não mostra posse velha) e
+    // casamento exige título + sobrenome do autor
+    assert(appJs.includes("if (r.saved.possession === 'owned') parts.push('Você já tem')") &&
+      appJs.includes("else if (r.saved.possession === 'want') parts.push('Na sua lista')") &&
+      appJs.includes("if (r.saved.reading === 'read') parts.push('Já lido')") &&
+      appJs.includes('results.forEach(refreshSaved)'),
+      'busca: lido sem ter mostra Já lido (não já tem) e selo não fica velho no cache');
+    assert(serverJs.includes('surname(b.authors) === surname(r.authors)') &&
+      serverJs.includes('id: saved.id, possession: saved.possession, reading: saved.reading'),
+      'busca: casamento por título+autor, saved com posse/leitura reais');
     // Comprei: move na hora para Tenho (otimista) e avisa se o servidor falhar
     assert(appJs.includes("patchBook(book.id, { possession: 'owned' }, { optimistic: true })") &&
       appJs.includes('foi para a aba Tenho') &&
