@@ -283,6 +283,21 @@ async function main() {
       appJs.includes('Não consegui marcar como comprado'),
       'comprei: sai de A comprar, entra em Tenho e erro não é silencioso');
 
+    // capas: casamento estrito título+autor (autor diferente, kit/box e
+    // volume diferente rejeitados) e revalidação das capas já salvas
+    assert(serverJs.includes('function coverMatchScore(title, authors, productName, productAuthors)') &&
+      serverJs.includes("for (const w of ['kit', 'box', 'completa', 'completo'])") &&
+      serverJs.includes('if (!prodSurnames.includes(sn)) return null;'),
+      'capas: exige título + sobrenome do autor, rejeita kit/box');
+    assert(serverJs.includes("app.post('/api/books/revalidate-covers'") &&
+      serverJs.includes("action: 'replaced'") && serverJs.includes("action: 'removed'"),
+      'capas: rota de revalidação troca/remove capa que não corresponde');
+    assert(html.includes('id="covers-btn"') &&
+      appJs.includes("api('/api/books/revalidate-covers', { method: 'POST' })"),
+      'capas: botão Corrigir capas no menu da conta');
+    r = await client()('POST', '/api/books/revalidate-covers');
+    assert(r.status === 401, 'capas: revalidação exige login');
+
     r = await ana('DELETE', `/api/books/${bookId}`);
     assert(r.status === 200, 'remover livro');
     console.log('\nTodos os testes passaram.');
