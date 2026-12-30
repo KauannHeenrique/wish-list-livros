@@ -10,6 +10,9 @@ e-mail e senha e tem a lista isolada das outras.
 - Clicar num livro abre a ficha com capa, sinopse, avaliação (estrelas +
   resenha), remover e comparador de preços.
 - Busca de livros só em português (Google Books, com Open Library de reserva).
+- Visual idêntico ao app do Muse: tema verde-escuro `#1d4d3b` sobre
+  `#eef2ef`, títulos em Lora, hero com total/contadores por aba, 4 abas com
+  ícones e badges, cards em lista vertical, modo claro/escuro.
 - **Importar**: botão no topo (logado) aceita um arquivo JSON exportado
   (`{ "books": [...] }`) e insere os livros na sua conta sem duplicar
   (título+autor), preservando posse, leitura, nota, resenha, preço,
@@ -17,9 +20,12 @@ e-mail e senha e tem a lista isolada das outras.
 - Sugestões só aparecem ao clicar em **Gerar recomendações**, desconsiderando
   livros que você já tem ou que já estão na lista. Com `OPENAI_API_KEY`,
   usa IA; sem ela, sugere por autor/assunto.
+- Importar por link de loja, adicionar manualmente, prioridade e
+  ordenação (Prioridade/Mais recentes/Menor preço/Título); capas e sinopses
+  que faltam são buscadas automaticamente ao importar/adicionar.
 - Comparador: Amazon, Livrarias Curitiba, Mercado Livre, Magazine Luiza,
   Estante Virtual e Americanas, com link de cada loja e selo de "mais em
-  conta" quando há preço real (hoje a Livrarias Curitiba retorna preço via
+  conta" quando há preço real (Livrarias Curitiba e Martins Fontes retornam preço via
   API pública dela; as demais bloqueiam leitura automática, então entram só
   com link de busca — nenhum preço é inventado).
 
