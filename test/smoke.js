@@ -230,11 +230,17 @@ async function main() {
       html.includes('id="import-btn"') && html.includes('id="privacy-btn"') &&
       html.includes('id="theme-btn"') && html.includes('id="logout"'),
       'menu: foto, importar, privacidade, tema e sair dentro do menu');
-    // apagar o texto da busca limpa os resultados (livros e pessoas)
+    // busca de livros ao vivo: sem botão, resultados conforme digita
+    // (debounce + cache + cancelamento); apagar o texto limpa os resultados
     const appJs = await (await fetch(BASE + '/app.js')).text();
+    assert(!html.includes('id="search-btn"'),
+      'busca: sem botão Buscar, é ao vivo');
     assert(appJs.includes("$('#search').addEventListener('input', onSearchInput)") &&
-      appJs.includes('function clearSearch()'),
-      'busca: limpar o campo apaga resultados de livros');
+      appJs.includes('function clearSearch()') &&
+      appJs.includes('searchTimer = setTimeout(doSearch, SEARCH_DEBOUNCE_MS)') &&
+      appJs.includes('AbortController') &&
+      appJs.includes('searchCache'),
+      'busca: digitar busca com debounce/cache e limpar o campo apaga resultados de livros');
     assert(appJs.includes("$('#people-q').addEventListener('input', onPeopleInput)") &&
       appJs.includes('function clearPeopleSearch()'),
       'busca: limpar o campo apaga resultados de pessoas');
