@@ -1,4 +1,4 @@
-# Wish List de Livros
+# Meu Acervo Virtual
 
 Site independente (sem Muse) para organizar seus livros: **A comprar**,
 **Tenho**, **Lidos** e **Sugestões**. Cada pessoa cria a própria conta com
@@ -31,8 +31,11 @@ e-mail e senha e tem a lista isolada das outras.
 
 ## Stack
 
-- **Node.js ≥ 22.5** + **Express** (única dependência).
-- **SQLite** embutido no Node (`node:sqlite`), sem servidor de banco.
+- **Node.js ≥ 22.5** + **Express** e **pg** (driver do Postgres).
+- **Banco:** com `DATABASE_URL`, usa **Postgres externo** (ex.: Neon
+  grátis) — é o modo de produção, para contas e livros não sumirem a cada
+  deploy. Sem `DATABASE_URL`, usa **SQLite** embutido no Node
+  (`node:sqlite`), para rodar local e nos testes.
 - Senhas com **scrypt** (hash forte com salt) e sessão em cookie
   `httpOnly` (o banco guarda só o hash do token).
 - Frontend em HTML/CSS/JS puro, servido pelo próprio servidor, responsivo.
@@ -47,7 +50,9 @@ cp .env.example .env   # opcional; ajuste se quiser
 npm start              # http://localhost:3000
 ```
 
-O banco é criado vazio em `data/livros.db` na primeira execução.
+Sem `DATABASE_URL`, o banco SQLite é criado vazio em `data/livros.db` na
+primeira execução. Com `DATABASE_URL`, as tabelas são criadas
+automaticamente no Postgres na inicialização.
 Teste rápido (cadastro, login, abas, avaliação, isolamento entre contas):
 
 ```bash
@@ -61,7 +66,8 @@ Veja `.env.example`. Resumo:
 | Variável | Para quê |
 |---|---|
 | `PORT` | Porta do servidor (padrão 3000; hospedagens injetam a delas) |
-| `DATABASE_PATH` | Caminho do arquivo SQLite (padrão `./data/livros.db`) |
+| `DATABASE_URL` | Connection string do Postgres externo (produção; ver Neon abaixo). Sem ela, usa SQLite local |
+| `DATABASE_PATH` | Caminho do arquivo SQLite local (padrão `./data/livros.db`) |
 | `COOKIE_SECURE` | `1` em produção com HTTPS (cookie só via conexão segura) |
 | `OPENAI_API_KEY` | Opcional: recomendações via IA |
 | `OPENAI_MODEL` | Opcional: modelo da OpenAI (padrão `gpt-4o-mini`) |
@@ -81,12 +87,31 @@ Veja `.env.example`. Resumo:
    - Build: `npm install`
    - Start: `npm start`
    - Node ≥ 22.5 (defina `NODE_VERSION=22` se precisar).
-3. **Importante — disco persistente:** o SQLite é um arquivo. Sem volume
-   persistente, contas e livros somem a cada deploy/reinício. No Render,
-   adicione um *Persistent Disk* (ex.: montado em `/data`) e defina
-   `DATABASE_PATH=/data/livros.db`. No Railway, adicione um *Volume* e faça
-   o mesmo. (Planos gratuitos geralmente não têm disco persistente.)
+3. **Importante — banco que não reseta:** no plano grátis do Render o
+   disco é temporário: sem banco externo, contas e livros somem a cada
+   deploy/reinício. Configure o Postgres grátis do Neon (passo a passo
+   abaixo) e defina `DATABASE_URL` no Render. Com isso os dados ficam
+   fora do servidor web e sobrevivem a deploys.
 4. Defina `COOKIE_SECURE=1` e, se quiser, as chaves opcionais.
+
+### Banco grátis no Neon (não reseta)
+
+1. Crie uma conta grátis em [neon.tech](https://neon.tech) (dá para entrar
+   com o GitHub).
+2. Crie um projeto novo (qualquer nome, ex.: `meu-acervo-virtual`; região
+   mais perto, ex.: AWS São Paulo `sa-east-1`, se aparecer).
+3. Na página do projeto, copie a **connection string** (começa com
+   `postgresql://...` e termina com `?sslmode=require`). É a senha do
+   banco: não cole em código nem compartilhe.
+4. No Render, abra o serviço do site → **Environment** → **Add
+   Environment Variable**: nome `DATABASE_URL`, valor = a connection
+   string copiada. Salve.
+5. O Render faz redeploy sozinho (ou use **Manual Deploy**). Na subida, o
+   site cria as tabelas no Neon automaticamente. Confira em
+   `/api/health`: deve responder `{"ok":true,"db":"postgres"}`.
+6. Como o banco começa vazio, crie sua conta de novo no site e reimporte
+   o JSON dos livros pelo botão **Importar**. Daí em diante, deploy
+   nenhum apaga mais nada.
 
 ### VPS (ex.: Ubuntu com Node instalado)
 
@@ -107,7 +132,7 @@ src/server.js --name livros`) e um proxy reverso com HTTPS (Caddy ou Nginx
 cd livros-site
 git init
 git add .
-git commit -m "Wish List de Livros: versão standalone com contas próprias"
+git commit -m "Meu Acervo Virtual: versão standalone com contas próprias"
 git branch -M main
 git remote add origin https://github.com/SEU-USUARIO/wish-list-de-livros.git
 git push -u origin main
@@ -119,8 +144,9 @@ então nenhuma conta, senha ou lista pessoal vai para o repositório.
 ## Estrutura
 
 ```
-src/server.js      API + autenticação + banco (SQLite)
-public/            frontend (index.html, style.css, app.js)
+src/server.js      API + autenticação
+src/db.js          banco: Postgres via DATABASE_URL ou SQLite local
+public/            frontend (index.html, style.css, app.js, config.js = nome do site)
 test/smoke.js      teste de fumaça (npm test)
 .env.example       variáveis de ambiente
 ```
