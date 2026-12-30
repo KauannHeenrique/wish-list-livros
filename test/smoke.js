@@ -101,6 +101,89 @@ async function main() {
       assert(bs.filter((b) => b.reading === 'read').length === 9, 'contador Lidos = 9 (sobreposto)');
     }
 
+
+    // ---------- comunidade: amizade, estante somente leitura, privacidade, feed ----------
+    const anaId = (await ana('GET', '/api/me')).data.user.id;
+    const betoId = (await beto('GET', '/api/me')).data.user.id;
+
+    r = await beto('GET', `/api/community/friends/${anaId}/shelf`);
+    assert(r.status === 403, 'comunidade: sem amizade não vê a estante');
+
+    r = await ana('GET', '/api/community/search?q=beto');
+    assert(r.data.results.length === 1 && r.data.results[0].id === betoId, 'comunidade: busca por nome encontra');
+    assert(!('email' in r.data.results[0]) && r.data.results[0].email_masked.includes('***'),
+      'comunidade: busca não expõe e-mail completo');
+    r = await ana('GET', '/api/community/search?q=beto@exemplo.com');
+    assert(r.data.results.length === 1, 'comunidade: busca por e-mail exato encontra');
+
+    r = await ana('POST', '/api/community/friends/request', { user_id: betoId });
+    assert(r.status === 201 && r.data.status === 'pending_sent', 'comunidade: pedido de amizade enviado');
+    r = await ana('POST', '/api/community/friends/request', { user_id: betoId });
+    assert(r.status === 409, 'comunidade: pedido duplicado é recusado');
+    r = await beto('GET', '/api/community');
+    assert(r.data.pending_received.length === 1, 'comunidade: Beto vê pedido pendente (badge)');
+    r = await ana('POST', `/api/community/friends/${betoId}/accept`);
+    assert(r.status === 404, 'comunidade: quem pediu não aceita o próprio pedido');
+    r = await beto('GET', `/api/community/friends/${anaId}/shelf`);
+    assert(r.status === 403, 'comunidade: pedido pendente ainda não libera a estante');
+    r = await beto('POST', `/api/community/friends/${anaId}/accept`);
+    assert(r.status === 200 && r.data.status === 'friends', 'comunidade: Beto aceita a amizade');
+
+    // eventos de feed gerados pelas ações da Ana
+    r = await ana('POST', '/api/books', { title: 'Desejo Novo', authors: 'Autora', possession: 'want', price_cents: 3990 });
+    assert(r.status === 201, 'comunidade: Ana adiciona desejo (gera evento)');
+    const desejoId = r.data.book.id;
+    const prio = (await ana('GET', '/api/books')).data.books.find((b) => b.title === 'Livro Prioritário');
+    await ana('PATCH', `/api/books/${prio.id}`, { reading: 'reading' });
+    await ana('PATCH', `/api/books/${prio.id}`, { reading: 'read', rating: 4, review: 'Muito bom' });
+
+    r = await beto('GET', `/api/community/friends/${anaId}/shelf`);
+    assert(r.status === 200 && r.data.books.some((b) => b.title === 'Desejo Novo'),
+      'comunidade: amigo vê a estante (desejos)');
+    assert(r.data.books.find((b) => b.title === 'Livro Prioritário').rating === 4,
+      'comunidade: amigo vê avaliação e resenha');
+    assert(r.data.counts.want >= 1 && r.data.counts.read >= 1, 'comunidade: contadores da estante do amigo');
+
+    // somente leitura de verdade: amigo não escreve em dado alheio
+    r = await beto('PATCH', `/api/books/${desejoId}`, { possession: 'owned' });
+    assert(r.status === 404, 'comunidade: amigo não altera livro alheio');
+    r = await beto('DELETE', `/api/books/${desejoId}`);
+    assert(r.status === 404, 'comunidade: amigo não remove livro alheio');
+
+    r = await beto('GET', '/api/community/feed');
+    const types = r.data.events.map((e) => e.type);
+    assert(types.includes('added_want') && types.includes('started_reading') &&
+      types.includes('finished_reading'), 'comunidade: feed mostra desejo, início e fim de leitura');
+    assert(r.data.events.find((e) => e.type === 'finished_reading').rating === 4,
+      'comunidade: feed mostra a nota ao terminar');
+
+    // privacidade: ocultar desejos some da estante e do feed
+    r = await ana('PUT', '/api/community/privacy', { show_want: false });
+    assert(r.data.privacy.show_want === false, 'comunidade: privacidade salva');
+    r = await beto('GET', `/api/community/friends/${anaId}/shelf`);
+    assert(!r.data.books.some((b) => b.title === 'Desejo Novo') && r.data.counts.want === null,
+      'comunidade: aba oculta some da estante do amigo');
+    r = await beto('GET', '/api/community/feed');
+    assert(!r.data.events.some((e) => e.type === 'added_want'),
+      'comunidade: evento de aba oculta some do feed');
+    await ana('PUT', '/api/community/privacy', { show_want: true });
+
+    // recusar e desfazer amizade
+    const caio = client();
+    await caio('POST', '/api/register', { name: 'Caio', email: 'caio@exemplo.com', password: 'senha-forte-4' });
+    const caioId = (await caio('GET', '/api/me')).data.user.id;
+    await caio('POST', '/api/community/friends/request', { email: 'ana@exemplo.com' });
+    r = await ana('POST', `/api/community/friends/${caioId}/reject`);
+    assert(r.status === 200, 'comunidade: recusar pedido');
+    r = await caio('GET', `/api/community/friends/${anaId}/shelf`);
+    assert(r.status === 403, 'comunidade: recusado não vê a estante');
+    await caio('POST', '/api/community/friends/request', { user_id: anaId });
+    await ana('POST', `/api/community/friends/${caioId}/accept`);
+    r = await caio('DELETE', `/api/community/friends/${anaId}`);
+    assert(r.status === 200, 'comunidade: desfazer amizade');
+    r = await caio('GET', `/api/community/friends/${anaId}/shelf`);
+    assert(r.status === 403, 'comunidade: após desfazer, estante volta a ser privada');
+
     r = await ana('DELETE', `/api/books/${bookId}`);
     assert(r.status === 200, 'remover livro');
     console.log('\nTodos os testes passaram.');
