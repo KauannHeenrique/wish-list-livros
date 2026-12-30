@@ -42,6 +42,115 @@ function toast(msg) {
   toastTimer = setTimeout(() => { el.hidden = true; }, 3400);
 }
 
+// ---------- avatar / foto de perfil ----------
+const initialOf = (name) => (name || '?').trim().charAt(0).toUpperCase() || '?';
+function avatarHtml(person, cls = '') {
+  const name = person?.name || person?.user_name || '?';
+  return person?.avatar_url
+    ? `<span class="avatar ${cls}" aria-hidden="true"><img src="${esc(person.avatar_url)}" alt=""></span>`
+    : `<span class="avatar ${cls}" aria-hidden="true">${esc(initialOf(name))}</span>`;
+}
+function paintAvatar(el, person) {
+  el.innerHTML = person?.avatar_url
+    ? `<img src="${esc(person.avatar_url)}" alt="">` : esc(initialOf(person?.name || person?.email));
+}
+function renderAccount() {
+  $('#account-name').textContent = user.name || user.email;
+  $('#menu-name').textContent = user.name || user.email;
+  $('#menu-email').textContent = user.email;
+  paintAvatar($('#avatar'), user);
+  paintAvatar($('#menu-avatar'), user);
+  $('#photo-btn-label').textContent = user.avatar_url ? 'Trocar foto de perfil' : 'Colocar foto de perfil';
+  $('#photo-remove').hidden = !user.avatar_url;
+}
+
+// ---------- menu expansível da conta ----------
+const accountMenu = $('#account-menu');
+const accountTrigger = $('#account-trigger');
+function setMenu(open) {
+  accountMenu.hidden = !open;
+  accountTrigger.setAttribute('aria-expanded', String(open));
+}
+accountTrigger.addEventListener('click', () => setMenu(accountMenu.hidden));
+document.addEventListener('click', (e) => {
+  if (!accountMenu.hidden && !e.target.closest('.account-bar')) setMenu(false);
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !accountMenu.hidden) {
+    setMenu(false);
+    accountTrigger.focus();
+  }
+});
+accountMenu.addEventListener('click', (e) => {
+  if (e.target.closest('.account-menu-item')) setMenu(false);
+});
+$('#privacy-btn').addEventListener('click', () => {
+  shelf = null;
+  $('#friend-shelf').hidden = true;
+  $('#community-main').hidden = false;
+  tab = 'community';
+  filter = 'all';
+  render();
+  setCview('privacy');
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+});
+
+// foto: redimensiona/comprime no aparelho (quadrado ~256px JPEG) e envia
+// como data URL pequena; o servidor valida tipo e tamanho e guarda no banco.
+async function photoToDataUrl(file) {
+  const bitmap = await createImageBitmap(file).catch(() => null);
+  let source = bitmap;
+  if (!source) {
+    source = await new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = URL.createObjectURL(file);
+    });
+  }
+  const side = Math.min(source.width, source.height);
+  const sx = (source.width - side) / 2;
+  const sy = (source.height - side) / 2;
+  for (const [size, quality] of [[256, 0.85], [256, 0.7], [192, 0.7], [160, 0.6]]) {
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    canvas.getContext('2d').drawImage(source, sx, sy, side, side, 0, 0, size, size);
+    const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', quality));
+    if (blob && blob.size <= 170 * 1024) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+      });
+    }
+  }
+  throw new Error('Não consegui comprimir essa foto. Tente outra imagem.');
+}
+$('#photo-btn').addEventListener('click', () => $('#photo-file').click());
+$('#photo-file').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    toast('Enviando foto…');
+    const photo = await photoToDataUrl(file);
+    user = (await api('/api/me/photo', { method: 'PUT', body: { photo } })).user;
+    renderAccount();
+    toast('Foto de perfil atualizada!');
+  } catch (err) {
+    toast('Não consegui colocar a foto: ' + err.message);
+  }
+});
+$('#photo-remove').addEventListener('click', async () => {
+  try {
+    user = (await api('/api/me/photo', { method: 'DELETE' })).user;
+    renderAccount();
+    toast('Foto removida.');
+  } catch (err) { toast(err.message); }
+});
+
 // ---------- tema ----------
 $('#theme-btn').addEventListener('click', () => {
   const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
@@ -85,8 +194,7 @@ $('#logout').addEventListener('click', async () => {
 async function enterApp() {
   $('#auth').hidden = true;
   $('#app').hidden = false;
-  $('#account-name').textContent = user.name || user.email;
-  $('#avatar').textContent = (user.name || user.email || '?').trim().charAt(0).toUpperCase();
+  renderAccount();
   await loadBooks();
   loadCommunity();
   maybeEnrich();
@@ -793,8 +901,7 @@ let cview = 'feed';
 let shelf = null; // { person, privacy, counts, books }
 let shelfFilter = 'all';
 
-const personAvatar = (name) =>
-  `<div class="avatar" aria-hidden="true">${esc((name || '?').trim().charAt(0).toUpperCase())}</div>`;
+const personAvatar = (person) => avatarHtml(person);
 
 async function loadCommunity() {
   try {
@@ -842,7 +949,7 @@ function relButton(person) {
 }
 function personCard(person, sub) {
   return `<div class="person">
-    ${personAvatar(person.name)}
+    ${personAvatar(person)}
     <div class="person-main">
       <div class="person-name">${esc(person.name)}</div>
       <div class="person-sub">${esc(sub ?? person.email_masked ?? '')}</div>
@@ -894,7 +1001,7 @@ function renderFriends() {
       personCard(p, 'quer ver sua estante e mostrar a dele(a)')).join('')}</div>` : '';
   $('#friends-list').innerHTML = community.friends.map((p) => `
     <div class="person">
-      ${personAvatar(p.name)}
+      ${personAvatar(p)}
       <div class="person-main">
         <div class="person-name">${esc(p.name)}</div>
         <div class="person-sub">${esc(p.email_masked)}</div>
@@ -938,7 +1045,8 @@ async function loadFeed() {
     <div class="feed-item">
       ${coverHtml({ title: e.book_title, authors: e.book_authors, cover_url: e.cover_url })}
       <div class="feed-main">
-        <p class="feed-text"><strong>${esc(e.user_name)}</strong> ${(FEED_TEXT[e.type] || FEED_TEXT.added_want)(e)}</p>
+        <div class="feed-head">${avatarHtml(e, 'avatar-sm')}
+        <p class="feed-text"><strong>${esc(e.user_name)}</strong> ${(FEED_TEXT[e.type] || FEED_TEXT.added_want)(e)}</p></div>
         ${e.book_authors ? `<p class="meta">${esc(e.book_authors)}</p>` : ''}
         ${starsHtml(e.rating)}
         <p class="feed-when">${timeAgo(e.created_at)}</p>
@@ -1074,7 +1182,7 @@ function shelfChips(b) {
 function renderShelf() {
   if (!shelf) return;
   const { person, privacy, counts: c, books: shelfBooks } = shelf;
-  $('#shelf-title').textContent = `Estante de ${person.name}`;
+  $('#shelf-title').innerHTML = `${avatarHtml(person)}<span>Estante de ${esc(person.name)}</span>`;
   const parts = [];
   if (c.want != null) parts.push(`${c.want} a comprar`);
   if (c.owned != null) parts.push(`${c.owned} que tem`);

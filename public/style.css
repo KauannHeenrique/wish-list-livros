@@ -344,3 +344,45 @@ dialog#detail::backdrop { background: rgba(10, 25, 18, .55); backdrop-filter: bl
   .person { flex-wrap:wrap; }
   .person-actions { width:100%; justify-content:flex-start; }
 }
+
+/* ---------- menu da conta + foto de perfil ---------- */
+.account-bar { position:relative; }
+.account-trigger { display:flex; align-items:center; gap:12px; width:100%; text-align:left;
+  background:none; border:none; padding:6px 8px 6px 6px; margin:-6px -8px -6px -6px;
+  border-radius:16px; color:var(--text); }
+.account-trigger:hover { background:var(--card-2); }
+.account-trigger:focus-visible { outline:2px solid var(--green-2); outline-offset:2px; }
+.account-trigger .account-main { display:flex; flex-direction:column; }
+.account-chevron { width:20px; height:20px; color:var(--muted); flex:none; transition:transform .15s ease; }
+.account-trigger[aria-expanded="true"] .account-chevron { transform:rotate(180deg); }
+.avatar { overflow:hidden; }
+.avatar img { width:100%; height:100%; object-fit:cover; display:block; }
+.avatar-lg { width:52px; height:52px; font-size:23px; }
+.avatar-sm { width:30px; height:30px; font-size:14px; }
+.account-menu { position:absolute; top:calc(100% + 8px); left:0; z-index:40;
+  width:min(330px, calc(100vw - 28px)); background:var(--card);
+  border:1px solid var(--line); border-radius:18px; box-shadow:0 20px 48px -14px rgba(10,25,18,.4);
+  padding:8px; }
+.account-menu-head { display:flex; align-items:center; gap:12px; padding:10px 10px 12px;
+  border-bottom:1px dashed var(--line); margin-bottom:6px; }
+.account-menu-id { display:flex; flex-direction:column; min-width:0; }
+.account-menu-name { font-family:Lora,Georgia,serif; font-weight:600; font-size:1.05rem;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.account-menu-email { color:var(--muted); font-size:.85rem;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.account-menu-item { display:flex; align-items:center; gap:11px; width:100%; text-align:left;
+  background:none; border:none; border-radius:12px; padding:11px 10px; color:var(--text);
+  font-weight:500; }
+.account-menu-item:hover, .account-menu-item:focus-visible { background:var(--card-2); outline:none; }
+.account-menu-item svg { width:19px; height:19px; color:var(--green); }
+html[data-theme="dark"] .account-menu-item svg { color:#8fd0ae; }
+.account-menu-item.danger { color:var(--red); border-top:1px dashed var(--line);
+  border-radius:0 0 12px 12px; margin-top:6px; padding-top:13px; }
+.account-menu-item.danger svg { color:var(--red); }
+.shelf-title { display:flex; align-items:center; gap:12px; }
+.shelf-title .avatar { width:44px; height:44px; font-size:19px; }
+.feed-head { display:flex; align-items:center; gap:9px; }
+.feed-head .feed-text { flex:1; min-width:0; }
+@media (max-width:560px) {
+  .account-sub { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+}
