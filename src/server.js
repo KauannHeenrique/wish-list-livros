@@ -1,0 +1,403 @@
+'use strict';
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const express = require('express');
+const { DatabaseSync } = require('node:sqlite');
+
+// ---------- configuração ----------
+const PORT = Number(process.env.PORT || 3000);
+const DB_PATH = path.resolve(__dirname, '..', process.env.DATABASE_PATH || './data/livros.db');
+const COOKIE_SECURE = process.env.COOKIE_SECURE === '1';
+const SESSION_DAYS = 30;
+
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+const db = new DatabaseSync(DB_PATH);
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS books (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    authors TEXT NOT NULL DEFAULT '',
+    price_cents INTEGER,
+    cover_url TEXT,
+    description TEXT NOT NULL DEFAULT '',
+    possession TEXT NOT NULL DEFAULT 'want' CHECK (possession IN ('want','owned','none')),
+    reading TEXT NOT NULL DEFAULT 'unread' CHECK (reading IN ('unread','reading','read')),
+    rating INTEGER CHECK (rating BETWEEN 1 AND 5),
+    review TEXT NOT NULL DEFAULT '',
+    store_url TEXT,
+    subjects TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_books_user ON books(user_id);
+  CREATE TABLE IF NOT EXISTS recommendations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    authors TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    cover_url TEXT,
+    dismissed INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+`);
+
+// ---------- senhas e sessões ----------
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `scrypt:${salt}:${hash}`;
+}
+function verifyPassword(password, stored) {
+  const [, salt, hash] = String(stored).split(':');
+  if (!salt || !hash) return false;
+  const candidate = crypto.scryptSync(password, salt, 64);
+  return crypto.timingSafeEqual(candidate, Buffer.from(hash, 'hex'));
+}
+const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
+
+function createSession(res, userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const expires = new Date(Date.now() + SESSION_DAYS * 864e5).toISOString();
+  db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?,?,?)')
+    .run(sha256(token), userId, expires);
+  res.setHeader('Set-Cookie',
+    `session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}` +
+    (COOKIE_SECURE ? '; Secure' : ''));
+}
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+function requireAuth(req, res, next) {
+  const token = parseCookies(req).session;
+  if (!token) return res.status(401).json({ error: 'Faça login para continuar.' });
+  const row = db.prepare(
+    `SELECT u.id, u.name, u.email FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ? AND s.expires_at > datetime('now')`).get(sha256(token));
+  if (!row) return res.status(401).json({ error: 'Sessão expirada. Faça login de novo.' });
+  req.user = row;
+  next();
+}
+
+// ---------- app ----------
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '256kb' }));
+app.use(express.static(path.join(__dirname, '..', 'public')));
+
+const clean = (v, max = 500) => String(v ?? '').trim().slice(0, max);
+const validEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
+
+// ---------- autenticação ----------
+app.post('/api/register', (req, res) => {
+  const name = clean(req.body.name, 80);
+  const email = clean(req.body.email, 160).toLowerCase();
+  const password = String(req.body.password || '');
+  if (!validEmail(email)) return res.status(400).json({ error: 'E-mail inválido.' });
+  if (password.length < 8) return res.status(400).json({ error: 'A senha precisa de pelo menos 8 caracteres.' });
+  try {
+    const info = db.prepare('INSERT INTO users (name, email, password_hash) VALUES (?,?,?)')
+      .run(name, email, hashPassword(password));
+    createSession(res, Number(info.lastInsertRowid));
+    res.status(201).json({ user: { id: Number(info.lastInsertRowid), name, email } });
+  } catch (e) {
+    if (String(e.message).includes('UNIQUE')) return res.status(409).json({ error: 'Já existe uma conta com esse e-mail.' });
+    throw e;
+  }
+});
+
+app.post('/api/login', (req, res) => {
+  const email = clean(req.body.email, 160).toLowerCase();
+  const password = String(req.body.password || '');
+  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+  if (!user || !verifyPassword(password, user.password_hash)) {
+    return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
+  }
+  createSession(res, user.id);
+  res.json({ user: { id: user.id, name: user.name, email: user.email } });
+});
+
+app.post('/api/logout', (req, res) => {
+  const token = parseCookies(req).session;
+  if (token) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token));
+  res.setHeader('Set-Cookie', 'session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0');
+  res.json({ ok: true });
+});
+
+app.get('/api/me', requireAuth, (req, res) => res.json({ user: req.user }));
+
+// ---------- livros ----------
+const bookOut = (b) => ({ ...b, subjects: JSON.parse(b.subjects || '[]') });
+
+app.get('/api/books', requireAuth, (req, res) => {
+  const rows = db.prepare('SELECT * FROM books WHERE user_id = ? ORDER BY id').all(req.user.id);
+  res.json({ books: rows.map(bookOut) });
+});
+
+app.post('/api/books', requireAuth, (req, res) => {
+  const title = clean(req.body.title, 300);
+  if (!title) return res.status(400).json({ error: 'Informe o título do livro.' });
+  const possession = ['want', 'owned', 'none'].includes(req.body.possession) ? req.body.possession : 'want';
+  const reading = ['unread', 'reading', 'read'].includes(req.body.reading) ? req.body.reading : 'unread';
+  const price = Number.isInteger(req.body.price_cents) ? req.body.price_cents : null;
+  const dup = db.prepare('SELECT id FROM books WHERE user_id = ? AND lower(title) = lower(?)')
+    .get(req.user.id, title);
+  if (dup) return res.status(409).json({ error: 'Esse livro já está na sua lista.', id: dup.id });
+  const info = db.prepare(
+    `INSERT INTO books (user_id, title, authors, price_cents, cover_url, description,
+       possession, reading, store_url, subjects) VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
+    req.user.id, title, clean(req.body.authors, 300), price,
+    clean(req.body.cover_url, 1000) || null, clean(req.body.description, 4000),
+    possession, reading, clean(req.body.store_url, 1000) || null,
+    JSON.stringify(Array.isArray(req.body.subjects) ? req.body.subjects.slice(0, 10) : []));
+  const book = db.prepare('SELECT * FROM books WHERE id = ?').get(Number(info.lastInsertRowid));
+  res.status(201).json({ book: bookOut(book) });
+});
+
+app.patch('/api/books/:id', requireAuth, (req, res) => {
+  const book = db.prepare('SELECT * FROM books WHERE id = ? AND user_id = ?')
+    .get(Number(req.params.id), req.user.id);
+  if (!book) return res.status(404).json({ error: 'Livro não encontrado.' });
+  const fields = {};
+  if (['want', 'owned', 'none'].includes(req.body.possession)) fields.possession = req.body.possession;
+  if (['unread', 'reading', 'read'].includes(req.body.reading)) fields.reading = req.body.reading;
+  if (req.body.rating === null || (Number.isInteger(req.body.rating) && req.body.rating >= 1 && req.body.rating <= 5)) {
+    fields.rating = req.body.rating;
+  }
+  if (typeof req.body.review === 'string') fields.review = clean(req.body.review, 4000);
+  if (typeof req.body.description === 'string') fields.description = clean(req.body.description, 4000);
+  if (Number.isInteger(req.body.price_cents) || req.body.price_cents === null) fields.price_cents = req.body.price_cents;
+  const keys = Object.keys(fields);
+  if (keys.length) {
+    db.prepare(`UPDATE books SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`)
+      .run(...keys.map((k) => fields[k]), book.id);
+  }
+  res.json({ book: bookOut(db.prepare('SELECT * FROM books WHERE id = ?').get(book.id)) });
+});
+
+app.delete('/api/books/:id', requireAuth, (req, res) => {
+  const info = db.prepare('DELETE FROM books WHERE id = ? AND user_id = ?')
+    .run(Number(req.params.id), req.user.id);
+  if (!info.changes) return res.status(404).json({ error: 'Livro não encontrado.' });
+  res.json({ ok: true });
+});
+
+// ---------- busca de livros (só português) ----------
+// Google Books primeiro (tem sinopse/preço); se a cota sem chave estourar,
+// cai para o Open Library filtrado em português. Nunca inventa dados.
+async function searchBooksPt(q) {
+  const key = process.env.GOOGLE_BOOKS_API_KEY ? `&key=${process.env.GOOGLE_BOOKS_API_KEY}` : '';
+  try {
+    const r = await fetch('https://www.googleapis.com/books/v1/volumes?q=' +
+      `${encodeURIComponent(q)}&langRestrict=pt&maxResults=20&printType=books${key}`,
+      { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) throw new Error(`Google Books ${r.status}`);
+    const data = await r.json();
+    const results = (data.items || [])
+      .filter((it) => (it.volumeInfo.language || 'pt').startsWith('pt'))
+      .map((it) => {
+        const v = it.volumeInfo;
+        return {
+          title: v.title || '',
+          authors: (v.authors || []).join(', '),
+          description: v.description || '',
+          cover_url: (v.imageLinks?.thumbnail || '').replace('http://', 'https://') || null,
+          subjects: v.categories || [],
+          price_cents: it.saleInfo?.listPrice?.currencyCode === 'BRL'
+            ? Math.round(it.saleInfo.listPrice.amount * 100) : null,
+          store_url: it.saleInfo?.buyLink || v.infoLink || null,
+        };
+      });
+    if (results.length) return results;
+  } catch { /* tenta o Open Library abaixo */ }
+  const r = await fetch('https://openlibrary.org/search.json?q=' +
+    `${encodeURIComponent(q)}&language=por&limit=20&fields=title,author_name,cover_i,subject`,
+    { signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw new Error(`Open Library ${r.status}`);
+  const data = await r.json();
+  return (data.docs || []).map((d) => ({
+    title: d.title || '',
+    authors: (d.author_name || []).join(', '),
+    description: '',
+    cover_url: d.cover_i ? `https://covers.openlibrary.org/b/id/${d.cover_i}-M.jpg` : null,
+    subjects: (d.subject || []).slice(0, 5),
+    price_cents: null,
+    store_url: null,
+  }));
+}
+
+app.get('/api/search', requireAuth, async (req, res) => {
+  const q = clean(req.query.q, 200);
+  if (!q) return res.json({ results: [] });
+  try {
+    const found = await searchBooksPt(q);
+    const mine = db.prepare('SELECT title, possession, reading FROM books WHERE user_id = ?').all(req.user.id);
+    const norm = (s) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const results = found.map((r) => {
+      const saved = mine.find((b) => norm(b.title) === norm(r.title));
+      return { ...r, saved: saved ? { possession: saved.possession, reading: saved.reading } : null };
+    });
+    res.json({ results });
+  } catch {
+    res.status(502).json({ error: 'A busca de livros está indisponível agora. Tente de novo em instantes.' });
+  }
+});
+
+// ---------- comparador de preços ----------
+const STORES = [
+  { name: 'Amazon', search: (q) => `https://www.amazon.com.br/s?k=${encodeURIComponent(q)}` },
+  { name: 'Livrarias Curitiba', search: (q) => `https://www.livrariascuritiba.com.br/busca?termo=${encodeURIComponent(q)}` },
+  { name: 'Mercado Livre', search: (q) => `https://lista.mercadolivre.com.br/${encodeURIComponent(q.replace(/\s+/g, '-'))}` },
+  { name: 'Magazine Luiza', search: (q) => `https://www.magazineluiza.com.br/busca/${encodeURIComponent(q)}/` },
+  { name: 'Estante Virtual', search: (q) => `https://www.estantevirtual.com.br/busca?q=${encodeURIComponent(q)}` },
+  { name: 'Americanas', search: (q) => `https://www.americanas.com.br/busca/${encodeURIComponent(q)}` },
+];
+
+async function livrariasCuritibaPrice(title) {
+  // API pública do catálogo VTEX da loja; retorna preço real ou null (nunca inventa).
+  const url = 'https://www.livrariascuritiba.com.br/api/catalog_system/pub/products/search?ft=' +
+    encodeURIComponent(title);
+  const r = await fetch(url, { signal: AbortSignal.timeout(6000), headers: { accept: 'application/json' } });
+  if (!r.ok) return null;
+  const products = await r.json();
+  const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const match = (Array.isArray(products) ? products : [])
+    .find((p) => norm(p.productName).includes(norm(title).slice(0, 24)));
+  const offer = match?.items?.[0]?.sellers?.[0]?.commertialOffer;
+  if (!offer || !(offer.Price > 0)) return null;
+  return { price_cents: Math.round(offer.Price * 100), url: match.link || null };
+}
+
+app.get('/api/prices', requireAuth, async (req, res) => {
+  const title = clean(req.query.title, 300);
+  const authors = clean(req.query.authors, 200);
+  if (!title) return res.status(400).json({ error: 'Informe o título.' });
+  const q = authors ? `${title} ${authors.split(',')[0]}` : title;
+  const offers = STORES.map((s) => ({ store: s.name, url: s.search(q), price_cents: null }));
+  try {
+    const lc = await livrariasCuritibaPrice(title);
+    if (lc) {
+      const row = offers.find((o) => o.store === 'Livrarias Curitiba');
+      row.price_cents = lc.price_cents;
+      if (lc.url) row.url = lc.url;
+    }
+  } catch { /* loja indisponível: fica só o link de busca */ }
+  const priced = offers.filter((o) => o.price_cents != null);
+  const cheapest = priced.length ? priced.reduce((a, b) => (a.price_cents <= b.price_cents ? a : b)).store : null;
+  res.json({ offers, cheapest });
+});
+
+// ---------- recomendações (só ao clicar em gerar) ----------
+app.get('/api/recommendations', requireAuth, (req, res) => {
+  const rows = db.prepare(
+    'SELECT * FROM recommendations WHERE user_id = ? AND dismissed = 0 ORDER BY id DESC').all(req.user.id);
+  res.json({ recommendations: rows });
+});
+
+app.post('/api/recommendations/:id/dismiss', requireAuth, (req, res) => {
+  db.prepare('UPDATE recommendations SET dismissed = 1 WHERE id = ? AND user_id = ?')
+    .run(Number(req.params.id), req.user.id);
+  res.json({ ok: true });
+});
+
+async function aiRecommendations(books) {
+  const key = process.env.OPENAI_API_KEY;
+  if (!key) return null;
+  const liked = books.filter((b) => b.reading === 'read' || b.rating >= 4)
+    .map((b) => `${b.title} (${b.authors}) nota ${b.rating || '-'}`).join('; ');
+  const owned = books.map((b) => b.title).join('; ');
+  const r = await fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    signal: AbortSignal.timeout(30000),
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+    body: JSON.stringify({
+      model: process.env.OPENAI_MODEL || 'gpt-4o-mini',
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: 'Você recomenda livros com edição em português brasileiro. Responda só JSON: {"recommendations":[{"title":"","authors":"","reason":""}]} com 6 itens, título e motivo em pt-BR.' },
+        { role: 'user', content: `Livros que a pessoa leu/gostou: ${liked || 'nenhum ainda'}. NÃO recomende nenhum destes (já tem ou já quer): ${owned}` },
+      ],
+    }),
+  });
+  if (!r.ok) throw new Error(`OpenAI ${r.status}`);
+  const data = await r.json();
+  return JSON.parse(data.choices[0].message.content).recommendations || [];
+}
+
+async function heuristicRecommendations(books) {
+  // Sem chave de IA: sugere outros livros dos autores/assuntos mais presentes.
+  const counts = new Map();
+  for (const b of books) {
+    for (const a of b.authors.split(',').map((s) => s.trim()).filter(Boolean)) {
+      counts.set(a, (counts.get(a) || 0) + 2);
+    }
+    for (const s of JSON.parse(b.subjects || '[]')) counts.set(s, (counts.get(s) || 0) + 1);
+  }
+  const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k]) => k);
+  const out = [];
+  for (const term of top) {
+    let results = [];
+    try { results = await searchBooksPt(term); } catch { continue; }
+    for (const r of results) {
+      out.push({ ...r, reason: `Porque você tem livros de ${term} na sua lista.` });
+      if (out.length >= 12) break;
+    }
+  }
+  return out;
+}
+
+app.post('/api/recommendations/generate', requireAuth, async (req, res) => {
+  const books = db.prepare('SELECT * FROM books WHERE user_id = ?').all(req.user.id);
+  if (!books.length) return res.status(400).json({ error: 'Adicione alguns livros primeiro para gerar sugestões.' });
+  const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+  const excluded = new Set(books.map((b) => norm(b.title))); // já tem ou já está na lista
+  let generated;
+  try {
+    generated = (await aiRecommendations(books)) ?? (await heuristicRecommendations(books));
+  } catch {
+    try { generated = await heuristicRecommendations(books); }
+    catch { return res.status(502).json({ error: 'Não consegui gerar recomendações agora.' }); }
+  }
+  const seen = new Set();
+  const fresh = generated.filter((g) => {
+    const t = norm(g.title);
+    if (!t || excluded.has(t) || seen.has(t)) return false;
+    seen.add(t);
+    return true;
+  }).slice(0, 6);
+  const insert = db.prepare(
+    'INSERT INTO recommendations (user_id, title, authors, reason, cover_url) VALUES (?,?,?,?,?)');
+  for (const g of fresh) {
+    insert.run(req.user.id, clean(g.title, 300), clean(g.authors, 300), clean(g.reason, 500), g.cover_url || null);
+  }
+  const rows = db.prepare(
+    'SELECT * FROM recommendations WHERE user_id = ? AND dismissed = 0 ORDER BY id DESC').all(req.user.id);
+  res.json({ recommendations: rows, generated: fresh.length });
+});
+
+app.get('/api/health', (req, res) => res.json({ ok: true }));
+
+if (require.main === module) {
+  app.listen(PORT, () => console.log(`Wish List de Livros em http://localhost:${PORT}`));
+}
+module.exports = app;
