@@ -720,11 +720,50 @@ $('#detail').addEventListener('click', (e) => {
 });
 
 // ---------- busca (só português) ----------
+// Posse e leitura são independentes: "Você já tem" SÓ quando
+// possession === 'owned'. Livro só lido (none/want + read) é "Já lido",
+// nunca "já tem"; livro na lista de desejos é "Na sua lista".
 function savedTag(r) {
   if (!r.saved) return null;
-  if (r.saved.possession === 'owned') return 'Você já tem';
-  if (r.saved.reading === 'read') return 'Já lido';
-  return 'Na lista';
+  const parts = [];
+  if (r.saved.possession === 'owned') parts.push('Você já tem');
+  else if (r.saved.possession === 'want') parts.push('Na sua lista');
+  if (r.saved.reading === 'read') parts.push('Já lido');
+  else if (r.saved.reading === 'reading') parts.push('Lendo');
+  return parts.join(' · ') || 'Na lista';
+}
+// O estado salvo é recalculado da lista atual a cada exibição: o cache da
+// busca guarda os resultados, mas posse/leitura podem ter mudado depois
+// (ex.: desmarcou "Tenho" em Lidos) e o selo não pode ficar velho.
+const normTitle = (s) => String(s || '').toLowerCase().normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+const authorSurname = (s) => normTitle(String(s || '').split(',')[0]).split(' ').filter(Boolean).pop() || '';
+function refreshSaved(r) {
+  const mine = books.find((b) => normTitle(b.title) === normTitle(r.title) &&
+    (!authorSurname(b.authors) || !authorSurname(r.authors) ||
+      authorSurname(b.authors) === authorSurname(r.authors)));
+  r.saved = mine ? { id: mine.id, possession: mine.possession, reading: mine.reading } : null;
+  return r;
+}
+function searchActionsHtml(r, i) {
+  if (!r.saved) {
+    return `<button class="btn-chip primary" data-add="${i}" data-mode="want">A comprar</button>
+            <button class="btn-chip" data-add="${i}" data-mode="owned">Já tenho</button>
+            <button class="btn-chip" data-add="${i}" data-mode="read">Já li (não tenho)</button>`;
+  }
+  const chip = `<span class="chip">${savedTag(r)}</span>`;
+  if (r.saved.possession === 'owned') {
+    // permite corrigir direto da busca se o registro diz que tem e não tem
+    return `${chip} <button class="btn-chip" data-fix="${i}" data-mode="none">Não tenho</button>`;
+  }
+  if (r.saved.possession === 'want') {
+    return `${chip} <button class="btn-chip" data-fix="${i}" data-mode="owned">Já tenho</button>`;
+  }
+  // lido/lendo sem ter: pode entrar na lista de desejos ou marcar que tem,
+  // sem perder o estado de leitura
+  return `${chip}
+          <button class="btn-chip primary" data-fix="${i}" data-mode="want">A comprar</button>
+          <button class="btn-chip" data-fix="${i}" data-mode="owned">Já tenho</button>`;
 }
 // Busca ao vivo: sem botão, os resultados aparecem conforme digita
 // (a partir de 2 caracteres, com debounce). Apagar o texto limpa os
@@ -757,6 +796,7 @@ function renderSearchResults(results) {
   const hint = $('#search-hint');
   hint.textContent = results.length ? '' : 'Nada encontrado em português para essa busca.';
   hint.hidden = !hint.textContent;
+  results.forEach(refreshSaved);
   $('#search-results').innerHTML = results.map((r, i) => `
       <article class="book" data-result="${i}">
         ${coverHtml(r)}
@@ -765,16 +805,26 @@ function renderSearchResults(results) {
           ${metaLine(r) ? `<p class="meta">${esc(metaLine(r))}</p>` : ''}
           ${r.price_cents != null ? `<div class="price-line"><span class="price">${brl(r.price_cents)}</span>
             ${r.store_name ? `<span class="store">${esc(r.store_name)}</span>` : ''}</div>` : ''}
-          <div class="book-actions">
-            ${savedTag(r)
-              ? `<span class="chip">${savedTag(r)}</span>`
-              : `<button class="btn-chip primary" data-add="${i}" data-mode="want">A comprar</button>
-                 <button class="btn-chip" data-add="${i}" data-mode="owned">Já tenho</button>
-                 <button class="btn-chip" data-add="${i}" data-mode="read">Já li (não tenho)</button>`}
-          </div>
+          <div class="book-actions">${searchActionsHtml(r, i)}</div>
         </div>
       </article>`).join('');
   $('#search-results').onclick = async (e) => {
+    const fixBtn = e.target.closest('[data-fix]');
+    if (fixBtn) {
+      // livro já salvo: só muda a posse, preservando leitura/avaliação
+      const r = results[Number(fixBtn.dataset.fix)];
+      refreshSaved(r);
+      if (!r.saved) { renderSearchResults(results); return; }
+      fixBtn.disabled = true;
+      try {
+        await patchBook(r.saved.id, { possession: fixBtn.dataset.mode }, { optimistic: true });
+        renderSearchResults(results);
+        toast(fixBtn.dataset.mode === 'owned' ? `“${r.title}” foi para a aba Tenho.`
+          : fixBtn.dataset.mode === 'want' ? `“${r.title}” entrou na lista A comprar.`
+          : `“${r.title}” marcado como não tenho.`);
+      } catch (err) { toast(err.message); fixBtn.disabled = false; }
+      return;
+    }
     const btn = e.target.closest('[data-add]');
     if (!btn) return;
     const r = results[Number(btn.dataset.add)];
@@ -787,9 +837,10 @@ function renderSearchResults(results) {
                 reading: mode === 'read' ? 'read' : 'unread' },
       });
       books.push(book);
-      // mantém o cache coerente: se o termo voltar, mostra como já salvo
-      r.saved = { possession: book.possession, reading: book.reading };
-      btn.parentElement.innerHTML = `<span class="chip">${ICON.check} Adicionado</span>`;
+      // mantém o cache coerente: se o termo voltar, o selo vem do estado
+      // atual (refreshSaved), refletindo posse e leitura reais
+      r.saved = { id: book.id, possession: book.possession, reading: book.reading };
+      renderSearchResults(results);
       render();
       toast(`“${book.title}” adicionado.`);
       enrichTried = false; maybeEnrich();
