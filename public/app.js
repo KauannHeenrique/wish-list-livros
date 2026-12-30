@@ -478,11 +478,26 @@ function render() {
   $('#list').innerHTML = list.map(bookCard).join('');
 }
 
-async function patchBook(id, fields) {
-  const { book } = await api(`/api/books/${id}`, { method: 'PATCH', body: fields });
-  books = books.map((b) => (b.id === book.id ? book : b));
-  render();
-  return book;
+async function patchBook(id, fields, { optimistic = false } = {}) {
+  const before = books.find((b) => b.id === id);
+  if (optimistic && before) {
+    // reflete na tela na hora (ex.: Comprei sai de A comprar e entra em
+    // Tenho); se o servidor recusar/falhar, volta ao estado anterior.
+    books = books.map((b) => (b.id === id ? { ...b, ...fields } : b));
+    render();
+  }
+  try {
+    const { book } = await api(`/api/books/${id}`, { method: 'PATCH', body: fields });
+    books = books.map((b) => (b.id === book.id ? book : b));
+    render();
+    return book;
+  } catch (err) {
+    if (optimistic && before) {
+      books = books.map((b) => (b.id === id ? before : b));
+      render();
+    }
+    throw err;
+  }
 }
 async function removeBook(book) {
   await api(`/api/books/${book.id}`, { method: 'DELETE' });
@@ -527,8 +542,10 @@ $('#list').addEventListener('click', async (e) => {
   if (act === 'read') { e.stopPropagation(); return openDetail(book, { focusRating: true }); }
   if (act === 'start-reading') {
     e.stopPropagation();
-    await patchBook(book.id, { reading: 'reading' });
-    toast(`Boa leitura de “${book.title}”!`);
+    try {
+      await patchBook(book.id, { reading: 'reading' }, { optimistic: true });
+      toast(`Boa leitura de “${book.title}”!`);
+    } catch (err) { toast('Não consegui salvar: ' + err.message); }
     return;
   }
   if (e.target.closest('[data-stop]')) return; // checkbox Comprei/Tenho trata no change
@@ -547,11 +564,18 @@ $('#list').addEventListener('change', async (e) => {
   if (!card) return;
   const book = books.find((b) => b.id === Number(card.dataset.id));
   if (e.target.dataset.act === 'bought' && e.target.checked) {
-    await patchBook(book.id, { possession: 'owned' });
-    toast(`“${book.title}” foi para Livros que eu tenho.`);
+    try {
+      await patchBook(book.id, { possession: 'owned' }, { optimistic: true });
+      toast(`“${book.title}” foi para a aba Tenho.`);
+    } catch (err) {
+      toast('Não consegui marcar como comprado: ' + err.message);
+    }
   }
   if (e.target.dataset.act === 'own') {
-    await patchBook(book.id, { possession: e.target.checked ? 'owned' : 'none' });
+    try {
+      await patchBook(book.id,
+        { possession: e.target.checked ? 'owned' : 'none' }, { optimistic: true });
+    } catch (err) { toast('Não consegui salvar: ' + err.message); }
   }
 });
 
@@ -661,16 +685,18 @@ function openDetail(book, { focusRating = false } = {}) {
   });
   $('#d-save').addEventListener('click', async () => {
     const page = $('#d-page').value === '' ? null : Number($('#d-page').value);
-    await patchBook(detailBook.id, {
-      possession: $('#d-possession').value,
-      reading: $('#d-reading').value,
-      priority: $('#d-priority').value || null,
-      current_page: Number.isInteger(page) ? page : null,
-      rating: detailRating || null,
-      review: $('#d-review').value,
-    });
-    dialog.close();
-    toast('Livro atualizado.');
+    try {
+      await patchBook(detailBook.id, {
+        possession: $('#d-possession').value,
+        reading: $('#d-reading').value,
+        priority: $('#d-priority').value || null,
+        current_page: Number.isInteger(page) ? page : null,
+        rating: detailRating || null,
+        review: $('#d-review').value,
+      }, { optimistic: true });
+      dialog.close();
+      toast('Livro atualizado.');
+    } catch (err) { toast('Não consegui salvar: ' + err.message); }
   });
   $('#d-close-btn').addEventListener('click', () => dialog.close());
   $('#d-remove').addEventListener('click', () => {
