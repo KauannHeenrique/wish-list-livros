@@ -9,7 +9,10 @@ e-mail e senha e tem a lista isolada das outras.
   contador de "tenho" é separado do de "lidos".
 - Clicar num livro abre a ficha com capa, sinopse, avaliação (estrelas +
   resenha), remover e comparador de preços.
-- Busca de livros só em português (Google Books, com Open Library de reserva).
+- Busca de livros só em português: catálogos da Livrarias Curitiba e da
+  Martins Fontes filtrando Idioma=Português (edição brasileira, com capa e
+  preço); Google Books/Open Library só de reserva, com filtro estrito de
+  idioma para não aparecer título em inglês.
 - Visual idêntico ao app do Muse: tema verde-escuro `#1d4d3b` sobre
   `#eef2ef`, títulos em Lora, hero com total/contadores por aba, 4 abas com
   ícones e badges, cards em lista vertical, modo claro/escuro.
@@ -84,12 +87,13 @@ Veja `.env.example`. Resumo:
 | `COOKIE_SECURE` | `1` em produção com HTTPS (cookie só via conexão segura) |
 | `OPENAI_API_KEY` | Opcional: recomendações via IA |
 | `OPENAI_MODEL` | Opcional: modelo da OpenAI (padrão `gpt-4o-mini`) |
-| `GOOGLE_BOOKS_API_KEY` | Opcional: aumenta a cota da busca de livros |
+| `GOOGLE_BOOKS_API_KEY` | Opcional: aumenta a cota da reserva de busca de livros |
 
-> Sem `GOOGLE_BOOKS_API_KEY`, a busca usa a cota pública compartilhada do
-> Google Books, que pode estourar; nesse caso o site cai automaticamente
-> para o Open Library (capas sim, sinopse nem sempre). Criar a chave é
-> grátis no Google Cloud Console (API "Books API").
+> A busca principal usa os catálogos das livrarias brasileiras e não
+> depende de chave. O Google Books é só reserva (sem chave, a cota pública
+> compartilhada pode estourar) e o Open Library é a última reserva, sempre
+> com filtro estrito de português. Criar a chave é grátis no Google Cloud
+> Console (API "Books API").
 
 ## Deploy
 
