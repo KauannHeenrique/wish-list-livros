@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wish List de Livros</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>📚 Wish List de Livros</h1>
+  <div id="userbar" hidden>
+    <span id="username"></span>
+    <button id="logout" class="ghost">Sair</button>
+  </div>
+</header>
+
+<section id="auth">
+  <div class="card auth-card">
+    <h2 id="auth-title">Entrar</h2>
+    <form id="auth-form">
+      <label id="name-field" hidden>Nome
+        <input name="name" autocomplete="name" placeholder="Seu nome">
+      </label>
+      <label>E-mail
+        <input name="email" type="email" required autocomplete="email" placeholder="voce@email.com">
+      </label>
+      <label>Senha
+        <input name="password" type="password" required minlength="8" autocomplete="current-password" placeholder="Mínimo 8 caracteres">
+      </label>
+      <p class="error" id="auth-error" hidden></p>
+      <button class="primary" id="auth-submit">Entrar</button>
+    </form>
+    <button class="link" id="auth-toggle">Não tem conta? Criar conta</button>
+  </div>
+</section>
+
+<main id="app" hidden>
+  <nav class="tabs" role="tablist">
+    <button data-tab="want" class="active">A comprar <span class="badge" id="count-want"></span></button>
+    <button data-tab="owned">Tenho <span class="badge" id="count-owned"></span></button>
+    <button data-tab="read">Lidos <span class="badge" id="count-read"></span></button>
+    <button data-tab="suggestions">Sugestões</button>
+  </nav>
+
+  <section class="searchbar">
+    <input id="search" type="search" placeholder="Buscar livro em português para adicionar…">
+    <button id="search-btn" class="primary">Buscar</button>
+  </section>
+  <p class="hint" id="search-hint"></p>
+  <div id="search-results" class="grid"></div>
+
+  <p class="total" id="total" hidden></p>
+  <div id="list" class="grid"></div>
+  <p class="empty" id="empty" hidden></p>
+
+  <section id="suggestions" hidden>
+    <button id="generate" class="primary">Gerar recomendações</button>
+    <p class="hint">As sugestões só aparecem quando você clica, e desconsideram livros que você já tem ou já estão na sua lista.</p>
+    <div id="rec-list" class="grid"></div>
+  </section>
+</main>
+
+<dialog id="detail">
+  <button class="close" id="detail-close" aria-label="Fechar">✕</button>
+  <div id="detail-body"></div>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>
