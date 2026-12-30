@@ -32,7 +32,11 @@ e-mail e senha e tem a lista isolada das outras.
   usa IA; sem ela, sugere por autor/assunto.
 - Importar por link de loja, adicionar manualmente, prioridade e
   ordenação (Prioridade/Mais recentes/Menor preço/Título); capas e sinopses
-  que faltam são buscadas automaticamente ao importar/adicionar.
+  que faltam são buscadas automaticamente ao importar/adicionar, sempre
+  conferindo título + autor (kit/box e volume diferente não entram; sem
+  correspondência confirmada fica a capa tipográfica). No menu da conta,
+  **Corrigir capas** recheca todas as capas já salvas e troca/remove as
+  que não correspondem ao livro.
 - **Comunidade**: adicione amigos pelo nome ou e-mail (a outra pessoa
   precisa aceitar) e veja a estante um do outro **somente leitura** —
   desejos, livros que tem, lendo agora, lidos com notas e resenhas —
