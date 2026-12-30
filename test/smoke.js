@@ -238,6 +238,11 @@ async function main() {
     assert(appJs.includes("$('#people-q').addEventListener('input', onPeopleInput)") &&
       appJs.includes('function clearPeopleSearch()'),
       'busca: limpar o campo apaga resultados de pessoas');
+    // Comprei: move na hora para Tenho (otimista) e avisa se o servidor falhar
+    assert(appJs.includes("patchBook(book.id, { possession: 'owned' }, { optimistic: true })") &&
+      appJs.includes('foi para a aba Tenho') &&
+      appJs.includes('Não consegui marcar como comprado'),
+      'comprei: sai de A comprar, entra em Tenho e erro não é silencioso');
 
     r = await ana('DELETE', `/api/books/${bookId}`);
     assert(r.status === 200, 'remover livro');
