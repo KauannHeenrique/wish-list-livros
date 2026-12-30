@@ -84,6 +84,18 @@ document.addEventListener('keydown', (e) => {
 accountMenu.addEventListener('click', (e) => {
   if (e.target.closest('.account-menu-item')) setMenu(false);
 });
+$('#covers-btn').addEventListener('click', async () => {
+  try {
+    toast('Rechecando as capas dos seus livros…');
+    const r = await api('/api/books/revalidate-covers', { method: 'POST' });
+    books = r.books;
+    render();
+    const changed = r.filled + r.replaced + r.removed;
+    toast(changed
+      ? `Capas corrigidas: ${r.replaced} trocada(s), ${r.filled} preenchida(s), ${r.removed} removida(s).`
+      : 'Capas conferidas: nenhuma precisou de correção.');
+  } catch (err) { toast('Não consegui corrigir as capas: ' + err.message); }
+});
 $('#privacy-btn').addEventListener('click', () => {
   shelf = null;
   $('#friend-shelf').hidden = true;
