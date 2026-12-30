@@ -230,6 +230,14 @@ async function main() {
       html.includes('id="import-btn"') && html.includes('id="privacy-btn"') &&
       html.includes('id="theme-btn"') && html.includes('id="logout"'),
       'menu: foto, importar, privacidade, tema e sair dentro do menu');
+    // apagar o texto da busca limpa os resultados (livros e pessoas)
+    const appJs = await (await fetch(BASE + '/app.js')).text();
+    assert(appJs.includes("$('#search').addEventListener('input', onSearchInput)") &&
+      appJs.includes('function clearSearch()'),
+      'busca: limpar o campo apaga resultados de livros');
+    assert(appJs.includes("$('#people-q').addEventListener('input', onPeopleInput)") &&
+      appJs.includes('function clearPeopleSearch()'),
+      'busca: limpar o campo apaga resultados de pessoas');
 
     r = await ana('DELETE', `/api/books/${bookId}`);
     assert(r.status === 200, 'remover livro');
