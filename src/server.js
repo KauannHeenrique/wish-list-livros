@@ -1,73 +1,20 @@
 'use strict';
 const path = require('path');
-const fs = require('fs');
 const crypto = require('crypto');
 const express = require('express');
-const { DatabaseSync } = require('node:sqlite');
+const { createDb } = require('./db');
 
 // ---------- configuração ----------
+// Nome do site (trocar aqui e em public/config.js).
+const SITE_NAME = 'Meu Acervo Virtual';
 const PORT = Number(process.env.PORT || 3000);
-const DB_PATH = path.resolve(__dirname, '..', process.env.DATABASE_PATH || './data/livros.db');
 const COOKIE_SECURE = process.env.COOKIE_SECURE === '1';
 const SESSION_DAYS = 30;
 
-fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-const db = new DatabaseSync(DB_PATH);
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
-  CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL DEFAULT '',
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    password_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-  CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    expires_at TEXT NOT NULL
-  );
-  CREATE TABLE IF NOT EXISTS books (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    title TEXT NOT NULL,
-    authors TEXT NOT NULL DEFAULT '',
-    price_cents INTEGER,
-    cover_url TEXT,
-    description TEXT NOT NULL DEFAULT '',
-    possession TEXT NOT NULL DEFAULT 'want' CHECK (possession IN ('want','owned','none')),
-    reading TEXT NOT NULL DEFAULT 'unread' CHECK (reading IN ('unread','reading','read')),
-    rating INTEGER CHECK (rating BETWEEN 1 AND 5),
-    review TEXT NOT NULL DEFAULT '',
-    store_url TEXT,
-    subjects TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-  CREATE INDEX IF NOT EXISTS idx_books_user ON books(user_id);
-  CREATE TABLE IF NOT EXISTS recommendations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    title TEXT NOT NULL,
-    authors TEXT NOT NULL DEFAULT '',
-    reason TEXT NOT NULL DEFAULT '',
-    cover_url TEXT,
-    dismissed INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-  );
-`);
-// migração leve: páginas/ano (importação)
-{
-  const cols = db.prepare('PRAGMA table_info(books)').all().map((c) => c.name);
-  if (!cols.includes('pages')) db.exec('ALTER TABLE books ADD COLUMN pages INTEGER');
-  if (!cols.includes('year')) db.exec('ALTER TABLE books ADD COLUMN year INTEGER');
-  if (!cols.includes('priority')) db.exec("ALTER TABLE books ADD COLUMN priority TEXT CHECK (priority IN ('high','medium','low'))");
-  if (!cols.includes('current_page')) db.exec('ALTER TABLE books ADD COLUMN current_page INTEGER');
-  if (!cols.includes('store_name')) db.exec('ALTER TABLE books ADD COLUMN store_name TEXT');
-  const rcols = db.prepare('PRAGMA table_info(recommendations)').all().map((c) => c.name);
-  if (!rcols.includes('description')) db.exec("ALTER TABLE recommendations ADD COLUMN description TEXT NOT NULL DEFAULT ''");
-  if (!rcols.includes('br_checked')) db.exec('ALTER TABLE recommendations ADD COLUMN br_checked INTEGER NOT NULL DEFAULT 0');
-}
+// Com DATABASE_URL (Postgres/Neon) os dados não resetam em deploy;
+// sem ela, SQLite local para desenvolvimento/testes. Ver src/db.js.
+const db = createDb();
+const dbReady = db.init();
 
 // ---------- senhas e sessões ----------
 function hashPassword(password) {
@@ -83,11 +30,11 @@ function verifyPassword(password, stored) {
 }
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
-function createSession(res, userId) {
+async function createSession(res, userId) {
   const token = crypto.randomBytes(32).toString('hex');
   const expires = new Date(Date.now() + SESSION_DAYS * 864e5).toISOString();
-  db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?,?,?)')
-    .run(sha256(token), userId, expires);
+  await db.run('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?,?,?)',
+    [sha256(token), userId, expires]);
   res.setHeader('Set-Cookie',
     `session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}` +
     (COOKIE_SECURE ? '; Secure' : ''));
@@ -100,16 +47,21 @@ function parseCookies(req) {
   }
   return out;
 }
-function requireAuth(req, res, next) {
-  const token = parseCookies(req).session;
-  if (!token) return res.status(401).json({ error: 'Faça login para continuar.' });
-  const row = db.prepare(
-    `SELECT u.id, u.name, u.email FROM sessions s JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = ? AND s.expires_at > datetime('now')`).get(sha256(token));
-  if (!row) return res.status(401).json({ error: 'Sessão expirada. Faça login de novo.' });
-  req.user = row;
-  next();
+async function requireAuth(req, res, next) {
+  try {
+    const token = parseCookies(req).session;
+    if (!token) return res.status(401).json({ error: 'Faça login para continuar.' });
+    const row = await db.get(
+      `SELECT u.id, u.name, u.email FROM sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ? AND s.expires_at > ?`,
+      [sha256(token), new Date().toISOString()]);
+    if (!row) return res.status(401).json({ error: 'Sessão expirada. Faça login de novo.' });
+    req.user = row;
+    next();
+  } catch (e) { next(e); }
 }
+// Express 4 não captura erro de handler async sozinho.
+const h = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 // ---------- app ----------
 const app = express();
@@ -121,66 +73,66 @@ const clean = (v, max = 500) => String(v ?? '').trim().slice(0, max);
 const validEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
 
 // ---------- autenticação ----------
-app.post('/api/register', (req, res) => {
+app.post('/api/register', h(async (req, res) => {
   const name = clean(req.body.name, 80);
   const email = clean(req.body.email, 160).toLowerCase();
   const password = String(req.body.password || '');
   if (!validEmail(email)) return res.status(400).json({ error: 'E-mail inválido.' });
   if (password.length < 8) return res.status(400).json({ error: 'A senha precisa de pelo menos 8 caracteres.' });
   try {
-    const info = db.prepare('INSERT INTO users (name, email, password_hash) VALUES (?,?,?)')
-      .run(name, email, hashPassword(password));
-    createSession(res, Number(info.lastInsertRowid));
+    const info = await db.run('INSERT INTO users (name, email, password_hash) VALUES (?,?,?)',
+      [name, email, hashPassword(password)]);
+    await createSession(res, Number(info.lastInsertRowid));
     res.status(201).json({ user: { id: Number(info.lastInsertRowid), name, email } });
   } catch (e) {
-    if (String(e.message).includes('UNIQUE')) return res.status(409).json({ error: 'Já existe uma conta com esse e-mail.' });
+    if (e.code === '23505' || /UNIQUE|duplicate key/i.test(String(e.message))) return res.status(409).json({ error: 'Já existe uma conta com esse e-mail.' });
     throw e;
   }
-});
+}));
 
-app.post('/api/login', (req, res) => {
+app.post('/api/login', h(async (req, res) => {
   const email = clean(req.body.email, 160).toLowerCase();
   const password = String(req.body.password || '');
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+  const user = await db.get('SELECT * FROM users WHERE email = ?', [email]);
   if (!user || !verifyPassword(password, user.password_hash)) {
     return res.status(401).json({ error: 'E-mail ou senha incorretos.' });
   }
-  createSession(res, user.id);
+  await createSession(res, user.id);
   res.json({ user: { id: user.id, name: user.name, email: user.email } });
-});
+}));
 
-app.post('/api/logout', (req, res) => {
+app.post('/api/logout', h(async (req, res) => {
   const token = parseCookies(req).session;
-  if (token) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token));
+  if (token) await db.run('DELETE FROM sessions WHERE token_hash = ?', [sha256(token)]);
   res.setHeader('Set-Cookie', 'session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0');
   res.json({ ok: true });
-});
+}));
 
 app.get('/api/me', requireAuth, (req, res) => res.json({ user: req.user }));
 
 // ---------- livros ----------
 const bookOut = (b) => ({ ...b, subjects: JSON.parse(b.subjects || '[]') });
 
-app.get('/api/books', requireAuth, (req, res) => {
-  const rows = db.prepare('SELECT * FROM books WHERE user_id = ? ORDER BY id').all(req.user.id);
+app.get('/api/books', requireAuth, h(async (req, res) => {
+  const rows = await db.all('SELECT * FROM books WHERE user_id = ? ORDER BY id', [req.user.id]);
   res.json({ books: rows.map(bookOut) });
-});
+}));
 
-app.post('/api/books', requireAuth, (req, res) => {
+app.post('/api/books', requireAuth, h(async (req, res) => {
   const title = clean(req.body.title, 300);
   if (!title) return res.status(400).json({ error: 'Informe o título do livro.' });
   const possession = ['want', 'owned', 'none'].includes(req.body.possession) ? req.body.possession : 'want';
   const reading = ['unread', 'reading', 'read'].includes(req.body.reading) ? req.body.reading : 'unread';
   const price = Number.isInteger(req.body.price_cents) ? req.body.price_cents : null;
-  const dup = db.prepare('SELECT id FROM books WHERE user_id = ? AND lower(title) = lower(?)')
-    .get(req.user.id, title);
+  const dup = await db.get('SELECT id FROM books WHERE user_id = ? AND lower(title) = lower(?)',
+    [req.user.id, title]);
   if (dup) return res.status(409).json({ error: 'Esse livro já está na sua lista.', id: dup.id });
   const priority = ['high', 'medium', 'low'].includes(req.body.priority) ? req.body.priority : null;
   const rating = Number.isInteger(req.body.rating) && req.body.rating >= 1 && req.body.rating <= 5 ? req.body.rating : null;
-  const info = db.prepare(
+  const info = await db.run(
     `INSERT INTO books (user_id, title, authors, price_cents, cover_url, description,
        possession, reading, rating, review, store_url, subjects, pages, year, priority, current_page, store_name)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, [
     req.user.id, title, clean(req.body.authors, 300), price,
     clean(req.body.cover_url, 1000) || null, clean(req.body.description, 4000),
     possession, reading, rating, clean(req.body.review, 4000),
@@ -190,16 +142,16 @@ app.post('/api/books', requireAuth, (req, res) => {
     Number.isInteger(req.body.year) ? req.body.year : null,
     priority,
     Number.isInteger(req.body.current_page) ? req.body.current_page : null,
-    clean(req.body.store_name, 120) || null);
-  const book = db.prepare('SELECT * FROM books WHERE id = ?').get(Number(info.lastInsertRowid));
+    clean(req.body.store_name, 120) || null]);
+  const book = await db.get('SELECT * FROM books WHERE id = ?', [Number(info.lastInsertRowid)]);
   res.status(201).json({ book: bookOut(book) });
-});
+}));
 
 // ---------- importar livros (JSON exportado) ----------
 // Aceita { books: [...] } ou uma lista direta. Insere sem duplicar
 // (título+autor, sem diferenciar maiúsculas/acentos), preservando
 // posse, leitura, nota, resenha, preço, sinopse e link.
-app.post('/api/books/import', requireAuth, express.json({ limit: '5mb' }), (req, res) => {
+app.post('/api/books/import', requireAuth, express.json({ limit: '5mb' }), h(async (req, res) => {
   const list = Array.isArray(req.body) ? req.body : req.body?.books;
   if (!Array.isArray(list)) {
     return res.status(400).json({ error: 'Arquivo inválido: esperado um JSON com a lista de livros.' });
@@ -208,15 +160,14 @@ app.post('/api/books/import', requireAuth, express.json({ limit: '5mb' }), (req,
   const norm = (s) => String(s || '').toLowerCase().normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
   const existing = new Set(
-    db.prepare('SELECT title, authors FROM books WHERE user_id = ?').all(req.user.id)
+    (await db.all('SELECT title, authors FROM books WHERE user_id = ?', [req.user.id]))
       .map((b) => `${norm(b.title)}|${norm(b.authors)}`));
-  const insert = db.prepare(
+  const insertSql =
     `INSERT INTO books (user_id, title, authors, price_cents, cover_url, description,
        possession, reading, rating, review, store_url, subjects, pages, year, priority, store_name)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
   let imported = 0; let skipped = 0;
-  db.exec('BEGIN');
-  try {
+  await db.transaction(async (tx) => {
     for (const raw of list) {
       const title = clean(raw?.title, 300);
       const authors = clean(raw?.authors, 300);
@@ -228,7 +179,7 @@ app.post('/api/books/import', requireAuth, express.json({ limit: '5mb' }), (req,
       const price = Number.isInteger(raw.priceCents) ? raw.priceCents
         : (Number.isInteger(raw.price_cents) ? raw.price_cents : null);
       const cover = clean(raw.coverUrl ?? raw.cover_url, 1000);
-      insert.run(req.user.id, title, authors, price,
+      await tx.run(insertSql, [req.user.id, title, authors, price,
         cover.startsWith('http') ? cover : null,
         clean(raw.description, 4000), possession, reading, rating,
         clean(raw.review, 4000), clean(raw.storeUrl ?? raw.store_url, 1000) || null,
@@ -236,21 +187,17 @@ app.post('/api/books/import', requireAuth, express.json({ limit: '5mb' }), (req,
         Number.isInteger(raw.pages) ? raw.pages : null,
         Number.isInteger(raw.year) ? raw.year : null,
         ['high', 'medium', 'low'].includes(raw.priority) ? raw.priority : null,
-        clean(raw.storeName ?? raw.store_name, 120) || null);
+        clean(raw.storeName ?? raw.store_name, 120) || null]);
       existing.add(`${norm(title)}|${norm(authors)}`);
       imported++;
     }
-    db.exec('COMMIT');
-  } catch (e) {
-    db.exec('ROLLBACK');
-    throw e;
-  }
+  });
   res.json({ imported, skipped, total: list.length });
-});
+}));
 
-app.patch('/api/books/:id', requireAuth, (req, res) => {
-  const book = db.prepare('SELECT * FROM books WHERE id = ? AND user_id = ?')
-    .get(Number(req.params.id), req.user.id);
+app.patch('/api/books/:id', requireAuth, h(async (req, res) => {
+  const book = await db.get('SELECT * FROM books WHERE id = ? AND user_id = ?',
+    [Number(req.params.id), req.user.id]);
   if (!book) return res.status(404).json({ error: 'Livro não encontrado.' });
   const fields = {};
   if (['want', 'owned', 'none'].includes(req.body.possession)) fields.possession = req.body.possession;
@@ -267,18 +214,18 @@ app.patch('/api/books/:id', requireAuth, (req, res) => {
   if (typeof req.body.authors === 'string') fields.authors = clean(req.body.authors, 300);
   const keys = Object.keys(fields);
   if (keys.length) {
-    db.prepare(`UPDATE books SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`)
-      .run(...keys.map((k) => fields[k]), book.id);
+    await db.run(`UPDATE books SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`,
+      [...keys.map((k) => fields[k]), book.id]);
   }
-  res.json({ book: bookOut(db.prepare('SELECT * FROM books WHERE id = ?').get(book.id)) });
-});
+  res.json({ book: bookOut(await db.get('SELECT * FROM books WHERE id = ?', [book.id])) });
+}));
 
-app.delete('/api/books/:id', requireAuth, (req, res) => {
-  const info = db.prepare('DELETE FROM books WHERE id = ? AND user_id = ?')
-    .run(Number(req.params.id), req.user.id);
+app.delete('/api/books/:id', requireAuth, h(async (req, res) => {
+  const info = await db.run('DELETE FROM books WHERE id = ? AND user_id = ?',
+    [Number(req.params.id), req.user.id]);
   if (!info.changes) return res.status(404).json({ error: 'Livro não encontrado.' });
   res.json({ ok: true });
-});
+}));
 
 // ---------- busca de livros (só português) ----------
 // Google Books primeiro (tem sinopse/preço); se a cota sem chave estourar,
@@ -330,12 +277,12 @@ async function searchBooksPt(q) {
   }));
 }
 
-app.get('/api/search', requireAuth, async (req, res) => {
+app.get('/api/search', requireAuth, h(async (req, res) => {
   const q = clean(req.query.q, 200);
   if (!q) return res.json({ results: [] });
   try {
     const found = await searchBooksPt(q);
-    const mine = db.prepare('SELECT title, possession, reading FROM books WHERE user_id = ?').all(req.user.id);
+    const mine = await db.all('SELECT title, possession, reading FROM books WHERE user_id = ?', [req.user.id]);
     const norm = (s) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     const results = found.map((r) => {
       const saved = mine.find((b) => norm(b.title) === norm(r.title));
@@ -345,7 +292,7 @@ app.get('/api/search', requireAuth, async (req, res) => {
   } catch {
     res.status(502).json({ error: 'A busca de livros está indisponível agora. Tente de novo em instantes.' });
   }
-});
+}));
 
 // ---------- comparador de preços ----------
 const STORES = [
@@ -373,7 +320,7 @@ async function livrariasCuritibaPrice(title) {
   return { price_cents: Math.round(offer.Price * 100), url: match.link || null };
 }
 
-app.get('/api/prices', requireAuth, async (req, res) => {
+app.get('/api/prices', requireAuth, h(async (req, res) => {
   const title = clean(req.query.title, 300);
   const authors = clean(req.query.authors, 200);
   if (!title) return res.status(400).json({ error: 'Informe o título.' });
@@ -396,7 +343,7 @@ app.get('/api/prices', requireAuth, async (req, res) => {
   const priced = offers.filter((o) => o.price_cents != null);
   const cheapest = priced.length ? priced.reduce((a, b) => (a.price_cents <= b.price_cents ? a : b)).store : null;
   res.json({ offers, cheapest });
-});
+}));
 
 // ---------- recomendações (só ao clicar em gerar) ----------
 // Regra: somente edições em português brasileiro. Nenhuma sugestão é
@@ -482,36 +429,36 @@ async function localizeRecommendation(g) {
 async function localizeSavedRecommendations(userId) {
   // Converte/limpa recomendações antigas gravadas em inglês: as que têm
   // edição brasileira são reescritas com o título pt-BR; as demais somem.
-  const pending = db.prepare(
-    'SELECT * FROM recommendations WHERE user_id = ? AND dismissed = 0 AND br_checked = 0')
-    .all(userId);
+  const pending = await db.all(
+    'SELECT * FROM recommendations WHERE user_id = ? AND dismissed = 0 AND br_checked = 0',
+    [userId]);
   for (const rec of pending) {
     let localized = null;
     try { localized = await localizeRecommendation(rec); } catch { localized = null; }
     if (localized) {
-      db.prepare(`UPDATE recommendations SET title = ?, authors = ?, reason = ?,
-        cover_url = ?, description = ?, br_checked = 1 WHERE id = ?`)
-        .run(localized.title, localized.authors, localized.reason,
-          localized.cover_url, localized.description, rec.id);
+      await db.run(`UPDATE recommendations SET title = ?, authors = ?, reason = ?,
+        cover_url = ?, description = ?, br_checked = 1 WHERE id = ?`,
+        [localized.title, localized.authors, localized.reason,
+          localized.cover_url, localized.description, rec.id]);
     } else {
-      db.prepare('UPDATE recommendations SET dismissed = 1, br_checked = 1 WHERE id = ?').run(rec.id);
+      await db.run('UPDATE recommendations SET dismissed = 1, br_checked = 1 WHERE id = ?', [rec.id]);
     }
   }
 }
 
-const listRecommendations = (userId) => db.prepare(
-  'SELECT * FROM recommendations WHERE user_id = ? AND dismissed = 0 ORDER BY id DESC').all(userId);
+const listRecommendations = (userId) => db.all(
+  'SELECT * FROM recommendations WHERE user_id = ? AND dismissed = 0 ORDER BY id DESC', [userId]);
 
-app.get('/api/recommendations', requireAuth, async (req, res) => {
+app.get('/api/recommendations', requireAuth, h(async (req, res) => {
   try { await localizeSavedRecommendations(req.user.id); } catch { /* mantém o que há */ }
-  res.json({ recommendations: listRecommendations(req.user.id) });
-});
+  res.json({ recommendations: await listRecommendations(req.user.id) });
+}));
 
-app.post('/api/recommendations/:id/dismiss', requireAuth, (req, res) => {
-  db.prepare('UPDATE recommendations SET dismissed = 1 WHERE id = ? AND user_id = ?')
-    .run(Number(req.params.id), req.user.id);
+app.post('/api/recommendations/:id/dismiss', requireAuth, h(async (req, res) => {
+  await db.run('UPDATE recommendations SET dismissed = 1 WHERE id = ? AND user_id = ?',
+    [Number(req.params.id), req.user.id]);
   res.json({ ok: true });
-});
+}));
 
 async function aiRecommendations(books) {
   const key = process.env.OPENAI_API_KEY;
@@ -562,8 +509,8 @@ async function heuristicRecommendations(books) {
   return out;
 }
 
-app.post('/api/recommendations/generate', requireAuth, async (req, res) => {
-  const books = db.prepare('SELECT * FROM books WHERE user_id = ?').all(req.user.id);
+app.post('/api/recommendations/generate', requireAuth, h(async (req, res) => {
+  const books = await db.all('SELECT * FROM books WHERE user_id = ?', [req.user.id]);
   if (!books.length) return res.status(400).json({ error: 'Adicione alguns livros primeiro para gerar sugestões.' });
   const excluded = new Set(books.map((b) => normRec(b.title))); // já tem ou já está na lista
   let generated;
@@ -599,15 +546,15 @@ app.post('/api/recommendations/generate', requireAuth, async (req, res) => {
       fresh.push(localized);
     }
   }));
-  const insert = db.prepare(
-    `INSERT INTO recommendations (user_id, title, authors, reason, cover_url, description, br_checked)
-     VALUES (?,?,?,?,?,?,1)`);
   for (const g of fresh.slice(0, 6)) {
-    insert.run(req.user.id, g.title, g.authors, g.reason, g.cover_url, g.description);
+    await db.run(
+      `INSERT INTO recommendations (user_id, title, authors, reason, cover_url, description, br_checked)
+       VALUES (?,?,?,?,?,?,1)`,
+      [req.user.id, g.title, g.authors, g.reason, g.cover_url, g.description]);
   }
   try { await localizeSavedRecommendations(req.user.id); } catch { /* novas já estão ok */ }
-  res.json({ recommendations: listRecommendations(req.user.id), generated: Math.min(fresh.length, 6) });
-});
+  res.json({ recommendations: await listRecommendations(req.user.id), generated: Math.min(fresh.length, 6) });
+}));
 
 
 // ---------- capas/sinopses automáticas (backfill) ----------
@@ -684,16 +631,16 @@ async function enrichBook(book) {
   }
   const keys = Object.keys(needs);
   if (keys.length) {
-    db.prepare(`UPDATE books SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`)
-      .run(...keys.map((k) => needs[k]), book.id);
+    await db.run(`UPDATE books SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`,
+      [...keys.map((k) => needs[k]), book.id]);
   }
   return keys.length > 0;
 }
 
-app.post('/api/books/enrich', requireAuth, async (req, res) => {
-  const rows = db.prepare(
+app.post('/api/books/enrich', requireAuth, h(async (req, res) => {
+  const rows = await db.all(
     `SELECT * FROM books WHERE user_id = ? AND (cover_url IS NULL OR cover_url = '' OR description = '')
-     ORDER BY id LIMIT 60`).all(req.user.id);
+     ORDER BY id LIMIT 60`, [req.user.id]);
   let enriched = 0;
   const queue = [...rows];
   await Promise.all(Array.from({ length: 4 }, async () => {
@@ -702,12 +649,12 @@ app.post('/api/books/enrich', requireAuth, async (req, res) => {
       try { if (await enrichBook(book)) enriched++; } catch { /* tenta o próximo */ }
     }
   }));
-  const books = db.prepare('SELECT * FROM books WHERE user_id = ? ORDER BY id').all(req.user.id);
+  const books = await db.all('SELECT * FROM books WHERE user_id = ? ORDER BY id', [req.user.id]);
   res.json({ enriched, checked: rows.length, books: books.map(bookOut) });
-});
+}));
 
 // ---------- importar por link de loja ----------
-app.post('/api/books/import-link', requireAuth, async (req, res) => {
+app.post('/api/books/import-link', requireAuth, h(async (req, res) => {
   const url = clean(req.body.url, 1000);
   let parsed;
   try { parsed = new URL(url); } catch { return res.status(400).json({ error: 'Link inválido.' }); }
@@ -734,7 +681,7 @@ app.post('/api/books/import-link', requireAuth, async (req, res) => {
   if (!title) {
     try {
       const r = await fetch(url, { signal: AbortSignal.timeout(9000),
-        headers: { 'user-agent': 'Mozilla/5.0 (compatible; WishListLivros/1.0)' } });
+        headers: { 'user-agent': 'Mozilla/5.0 (compatible; MeuAcervoVirtual/1.0)' } });
       if (!r.ok) throw new Error(String(r.status));
       const html = (await r.text()).slice(0, 600000);
       const meta = (prop) => {
@@ -755,23 +702,32 @@ app.post('/api/books/import-link', requireAuth, async (req, res) => {
     }
   }
   if (!title) return res.status(422).json({ error: 'Não encontrei o título do livro nesse link.' });
-  const dup = db.prepare('SELECT id FROM books WHERE user_id = ? AND lower(title) = lower(?)')
-    .get(req.user.id, title);
+  const dup = await db.get('SELECT id FROM books WHERE user_id = ? AND lower(title) = lower(?)',
+    [req.user.id, title]);
   if (dup) return res.status(409).json({ error: 'Esse livro já está na sua lista.', id: dup.id });
-  const info = db.prepare(
+  const info = await db.run(
     `INSERT INTO books (user_id, title, authors, price_cents, cover_url, description,
-       possession, reading, store_url, store_name) VALUES (?,?,?,?,?,?,'want','unread',?,?)`).run(
-    req.user.id, clean(title, 300), clean(authors, 300), price, cover,
-    clean(description, 4000), url, storeName);
-  let book = db.prepare('SELECT * FROM books WHERE id = ?').get(Number(info.lastInsertRowid));
+       possession, reading, store_url, store_name) VALUES (?,?,?,?,?,?,'want','unread',?,?)`,
+    [req.user.id, clean(title, 300), clean(authors, 300), price, cover,
+      clean(description, 4000), url, storeName]);
+  let book = await db.get('SELECT * FROM books WHERE id = ?', [Number(info.lastInsertRowid)]);
   try { await enrichBook(book); } catch { /* capa tipográfica resolve */ }
-  book = db.prepare('SELECT * FROM books WHERE id = ?').get(book.id);
+  book = await db.get('SELECT * FROM books WHERE id = ?', [book.id]);
   res.status(201).json({ book: bookOut(book) });
+}));
+
+app.get('/api/health', (req, res) => res.json({ ok: true, db: db.kind }));
+
+// Erros inesperados viram 500 em JSON (sem derrubar o processo).
+app.use((err, req, res, next) => {
+  console.error(err);
+  if (!res.headersSent) res.status(500).json({ error: 'Erro interno. Tente de novo.' });
 });
 
-app.get('/api/health', (req, res) => res.json({ ok: true }));
-
 if (require.main === module) {
-  app.listen(PORT, () => console.log(`Wish List de Livros em http://localhost:${PORT}`));
+  dbReady
+    .then(() => app.listen(PORT, () =>
+      console.log(`${SITE_NAME} em http://localhost:${PORT} (banco: ${db.kind})`)))
+    .catch((e) => { console.error('Falha ao iniciar o banco:', e.message); process.exit(1); });
 }
 module.exports = app;
