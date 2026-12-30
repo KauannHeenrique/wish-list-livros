@@ -1,5 +1,5 @@
 'use strict';
-/* Wish List de Livros — porte fiel do app Muse para o site standalone */
+/* Meu Acervo Virtual — porte fiel do app Muse para o site standalone */
 const $ = (s) => document.querySelector(s);
 const brl = (cents) => cents == null ? '' :
   'R$ ' + (cents / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
