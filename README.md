@@ -9,7 +9,9 @@ e-mail e senha e tem a lista isolada das outras.
   contador de "tenho" é separado do de "lidos".
 - Clicar num livro abre a ficha com capa, sinopse, avaliação (estrelas +
   resenha), remover e comparador de preços.
-- Busca de livros só em português: catálogos da Livrarias Curitiba e da
+- Busca de livros ao vivo (sem botão: resultados conforme digita, a
+  partir de 2 caracteres, com debounce e cache; apagar o texto limpa os
+  resultados) e só em português: catálogos da Livrarias Curitiba e da
   Martins Fontes filtrando Idioma=Português (edição brasileira, com capa e
   preço); Google Books/Open Library só de reserva, com filtro estrito de
   idioma para não aparecer título em inglês.
