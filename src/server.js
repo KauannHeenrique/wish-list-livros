@@ -56,6 +56,12 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
 `);
+// migração leve: páginas/ano (importação)
+{
+  const cols = db.prepare('PRAGMA table_info(books)').all().map((c) => c.name);
+  if (!cols.includes('pages')) db.exec('ALTER TABLE books ADD COLUMN pages INTEGER');
+  if (!cols.includes('year')) db.exec('ALTER TABLE books ADD COLUMN year INTEGER');
+}
 
 // ---------- senhas e sessões ----------
 function hashPassword(password) {
@@ -102,7 +108,7 @@ function requireAuth(req, res, next) {
 // ---------- app ----------
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '256kb' }));
+app.use((req, res, next) => req.path === '/api/books/import' ? next() : express.json({ limit: '256kb' })(req, res, next));
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
 const clean = (v, max = 500) => String(v ?? '').trim().slice(0, max);
@@ -172,6 +178,57 @@ app.post('/api/books', requireAuth, (req, res) => {
     JSON.stringify(Array.isArray(req.body.subjects) ? req.body.subjects.slice(0, 10) : []));
   const book = db.prepare('SELECT * FROM books WHERE id = ?').get(Number(info.lastInsertRowid));
   res.status(201).json({ book: bookOut(book) });
+});
+
+// ---------- importar livros (JSON exportado) ----------
+// Aceita { books: [...] } ou uma lista direta. Insere sem duplicar
+// (título+autor, sem diferenciar maiúsculas/acentos), preservando
+// posse, leitura, nota, resenha, preço, sinopse e link.
+app.post('/api/books/import', requireAuth, express.json({ limit: '5mb' }), (req, res) => {
+  const list = Array.isArray(req.body) ? req.body : req.body?.books;
+  if (!Array.isArray(list)) {
+    return res.status(400).json({ error: 'Arquivo inválido: esperado um JSON com a lista de livros.' });
+  }
+  if (list.length > 2000) return res.status(400).json({ error: 'Arquivo muito grande (máx. 2000 livros).' });
+  const norm = (s) => String(s || '').toLowerCase().normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+  const existing = new Set(
+    db.prepare('SELECT title, authors FROM books WHERE user_id = ?').all(req.user.id)
+      .map((b) => `${norm(b.title)}|${norm(b.authors)}`));
+  const insert = db.prepare(
+    `INSERT INTO books (user_id, title, authors, price_cents, cover_url, description,
+       possession, reading, rating, review, store_url, subjects, pages, year)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  let imported = 0; let skipped = 0;
+  db.exec('BEGIN');
+  try {
+    for (const raw of list) {
+      const title = clean(raw?.title, 300);
+      const authors = clean(raw?.authors, 300);
+      if (!title || existing.has(`${norm(title)}|${norm(authors)}`)) { skipped++; continue; }
+      const possession = ['want', 'owned', 'none'].includes(raw.possession) ? raw.possession : 'want';
+      const readingRaw = raw.readingState ?? raw.reading;
+      const reading = ['unread', 'reading', 'read'].includes(readingRaw) ? readingRaw : 'unread';
+      const rating = Number.isInteger(raw.rating) && raw.rating >= 1 && raw.rating <= 5 ? raw.rating : null;
+      const price = Number.isInteger(raw.priceCents) ? raw.priceCents
+        : (Number.isInteger(raw.price_cents) ? raw.price_cents : null);
+      const cover = clean(raw.coverUrl ?? raw.cover_url, 1000);
+      insert.run(req.user.id, title, authors, price,
+        cover.startsWith('http') ? cover : null,
+        clean(raw.description, 4000), possession, reading, rating,
+        clean(raw.review, 4000), clean(raw.storeUrl ?? raw.store_url, 1000) || null,
+        JSON.stringify(Array.isArray(raw.subjects) ? raw.subjects.slice(0, 10) : []),
+        Number.isInteger(raw.pages) ? raw.pages : null,
+        Number.isInteger(raw.year) ? raw.year : null);
+      existing.add(`${norm(title)}|${norm(authors)}`);
+      imported++;
+    }
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    throw e;
+  }
+  res.json({ imported, skipped, total: list.length });
 });
 
 app.patch('/api/books/:id', requireAuth, (req, res) => {
