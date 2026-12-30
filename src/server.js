@@ -488,11 +488,20 @@ app.get('/api/search', requireAuth, h(async (req, res) => {
   if (!q) return res.json({ results: [] });
   try {
     const found = await searchBooksPt(q);
-    const mine = await db.all('SELECT title, possession, reading FROM books WHERE user_id = ?', [req.user.id]);
-    const norm = (s) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const mine = await db.all('SELECT id, title, authors, possession, reading FROM books WHERE user_id = ?', [req.user.id]);
+    // Posse e leitura são independentes: saved carrega os dois campos como
+    // estão no banco (lido sem ter = possession none/want + reading read) e
+    // quem decide o selo é o cliente — "já tem" só com possession owned.
+    // O casamento exige título E sobrenome do autor: título igual de outro
+    // autor não é o livro da pessoa.
+    const norm = (s) => String(s || '').toLowerCase().normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+    const surname = (s) => norm(String(s || '').split(',')[0]).split(' ').filter(Boolean).pop() || '';
     const results = found.map((r) => {
-      const saved = mine.find((b) => norm(b.title) === norm(r.title));
-      return { ...r, saved: saved ? { possession: saved.possession, reading: saved.reading } : null };
+      const saved = mine.find((b) => norm(b.title) === norm(r.title) &&
+        (!surname(b.authors) || !surname(r.authors) || surname(b.authors) === surname(r.authors)));
+      return { ...r, saved: saved
+        ? { id: saved.id, possession: saved.possession, reading: saved.reading } : null };
     });
     res.json({ results });
   } catch {
