@@ -21,7 +21,7 @@ function client() {
     });
     const setCookie = r.headers.get('set-cookie');
     if (setCookie) cookie = setCookie.split(';')[0];
-    return { status: r.status, data: await r.json().catch(() => ({})) };
+    return { status: r.status, headers: r.headers, data: await r.json().catch(() => ({})) };
   };
 }
 const assert = (cond, msg) => { if (!cond) throw new Error('FALHOU: ' + msg); console.log('ok -', msg); };
@@ -183,6 +183,53 @@ async function main() {
     assert(r.status === 200, 'comunidade: desfazer amizade');
     r = await caio('GET', `/api/community/friends/${anaId}/shelf`);
     assert(r.status === 403, 'comunidade: após desfazer, estante volta a ser privada');
+
+    // ---------- foto de perfil + menu da conta ----------
+    const png1x1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+    r = await ana('GET', '/api/me');
+    assert(r.data.user.avatar_url === null, 'foto: sem foto, avatar_url é null (vale a inicial)');
+    r = await ana('PUT', '/api/me/photo', { photo: 'data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==' });
+    assert(r.status === 400, 'foto: tipo inválido é recusado');
+    r = await ana('PUT', '/api/me/photo', { photo: 'data:image/png;base64,' + 'A'.repeat(300 * 1024) });
+    assert(r.status === 400 || r.status === 413, 'foto: imagem grande demais é recusada');
+    r = await ana('PUT', '/api/me/photo', { photo: png1x1 });
+    assert(r.status === 200 && r.data.user.avatar_url.includes(`/api/users/${anaId}/photo?v=`),
+      'foto: upload salva e devolve avatar_url');
+    const anaAvatar = r.data.user.avatar_url;
+    r = await ana('GET', '/api/me');
+    assert(r.data.user.avatar_url === anaAvatar, 'foto: /api/me mantém a foto');
+    r = await beto('GET', anaAvatar);
+    assert(r.status === 200 && r.headers.get('content-type') === 'image/png',
+      'foto: amigo carrega a imagem pela rota do avatar');
+    r = await beto('GET', '/api/community');
+    assert(r.data.friends[0].avatar_url === anaAvatar, 'foto: aparece na lista de amigos');
+    r = await beto('GET', '/api/community/search?q=ana');
+    assert(r.data.results[0].avatar_url === anaAvatar, 'foto: aparece na busca de pessoas');
+    r = await beto('GET', '/api/community/feed');
+    assert(r.data.events.length && r.data.events[0].avatar_url === anaAvatar,
+      'foto: aparece no feed de atividade');
+    r = await beto('GET', `/api/community/friends/${anaId}/shelf`);
+    assert(r.data.person.avatar_url === anaAvatar, 'foto: aparece na estante do amigo');
+    // troca de foto gera nova versão (cache não segura a antiga)
+    const jpegMin = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAAQABADAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==';
+    r = await ana('PUT', '/api/me/photo', { photo: jpegMin });
+    assert(r.status === 200 && r.data.user.avatar_url !== anaAvatar, 'foto: trocar gera nova versão');
+    r = await beto('GET', r.data.user.avatar_url);
+    assert(r.status === 200 && r.headers.get('content-type') === 'image/jpeg', 'foto: nova imagem é servida');
+    r = await ana('DELETE', '/api/me/photo');
+    assert(r.status === 200 && r.data.user.avatar_url === null, 'foto: remover volta para a inicial');
+    r = await beto('GET', `/api/users/${anaId}/photo`);
+    assert(r.status === 404, 'foto: removida não é mais servida');
+    r = await client()('GET', `/api/users/${anaId}/photo`); // cliente novo, sem sessão
+    assert(r.status === 401, 'foto: sem login não acessa avatar');
+    // menu expansível no HTML servido (sem botões soltos no topo)
+    const html = await (await fetch(BASE + '/')).text();
+    assert(html.includes('id="account-trigger"') && html.includes('id="account-menu"'),
+      'menu: avatar/nome abre menu expansível');
+    assert(html.includes('id="photo-btn"') && html.includes('id="photo-remove"') &&
+      html.includes('id="import-btn"') && html.includes('id="privacy-btn"') &&
+      html.includes('id="theme-btn"') && html.includes('id="logout"'),
+      'menu: foto, importar, privacidade, tema e sair dentro do menu');
 
     r = await ana('DELETE', `/api/books/${bookId}`);
     assert(r.status === 200, 'remover livro');
