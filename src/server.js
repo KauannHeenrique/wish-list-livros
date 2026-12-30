@@ -66,6 +66,7 @@ db.exec(`
   if (!cols.includes('store_name')) db.exec('ALTER TABLE books ADD COLUMN store_name TEXT');
   const rcols = db.prepare('PRAGMA table_info(recommendations)').all().map((c) => c.name);
   if (!rcols.includes('description')) db.exec("ALTER TABLE recommendations ADD COLUMN description TEXT NOT NULL DEFAULT ''");
+  if (!rcols.includes('br_checked')) db.exec('ALTER TABLE recommendations ADD COLUMN br_checked INTEGER NOT NULL DEFAULT 0');
 }
 
 // ---------- senhas e sessões ----------
@@ -398,10 +399,112 @@ app.get('/api/prices', requireAuth, async (req, res) => {
 });
 
 // ---------- recomendações (só ao clicar em gerar) ----------
-app.get('/api/recommendations', requireAuth, (req, res) => {
-  const rows = db.prepare(
-    'SELECT * FROM recommendations WHERE user_id = ? AND dismissed = 0 ORDER BY id DESC').all(req.user.id);
-  res.json({ recommendations: rows });
+// Regra: somente edições em português brasileiro. Nenhuma sugestão é
+// exibida sem edição brasileira confirmada nos catálogos das livrarias
+// (Livrarias Curitiba / Martins Fontes, VTEX): o título exibido é o da
+// edição brasileira e o motivo é sempre em pt-BR. Sugestão sem edição
+// pt-BR confirmada é descartada — nunca mostrar título em inglês.
+const normRec = (s) => String(s || '').toLowerCase().normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+const surname = (authors) => {
+  const raw = String(authors || '').trim();
+  // Catálogos usam "SOBRENOME, Nome"; o resto usa "Nome Sobrenome".
+  if (raw.includes(',')) return normRec(raw.split(',')[0].trim().split(/\s+/).pop() || '');
+  const parts = raw.split(/\s+/);
+  return normRec(parts[parts.length - 1] || '');
+};
+const reasonPt = (reason, authors) => {
+  const r = clean(reason, 500);
+  // Motivo em inglês (IA fora do combinado) vira um motivo genérico em pt-BR.
+  if (!r || /\b(because|you|your|readers|fans of|if you|similar to|based on)\b/i.test(r)) {
+    return authors
+      ? `Sugerido pelo seu gosto por livros de ${String(authors).split(',')[0].trim()}.`
+      : 'Sugerido com base nos livros da sua lista.';
+  }
+  return r;
+};
+
+async function brEdition(title, authors) {
+  // Confirma a edição brasileira nos catálogos VTEX e devolve os dados dela.
+  for (const host of ['www.livrariascuritiba.com.br', 'www.martinsfontespaulista.com.br']) {
+    let found = null;
+    try { found = await vtexLookup(host, title); } catch { /* tenta a próxima loja */ }
+    if (!found?.product_name) continue;
+    // Catálogo brasileiro também vende importado: só vale Idioma português.
+    if (!/portug/.test(normRec(found.language))) continue;
+    const sn = surname(authors);
+    const prodSn = surname(found.authors);
+    // Com autor dos dois lados, exige o mesmo sobrenome (evita homônimo).
+    if (sn && prodSn && sn !== prodSn) continue;
+    return found;
+  }
+  return null;
+}
+
+async function localizeRecommendation(g) {
+  // 1) O título já é o da edição brasileira?
+  let found = await brEdition(g.title, g.authors);
+  if (!found) {
+    // "The Hobbit" -> tenta "O Hobbit"/"Hobbit" no catálogo brasileiro.
+    const bare = String(g.title).replace(/^(the|a|an)\s+/i, '');
+    for (const variant of [`O ${bare}`, `A ${bare}`, bare]) {
+      if (normRec(variant) === normRec(g.title)) continue;
+      found = await brEdition(variant, g.authors);
+      if (found) break;
+    }
+  }
+  // 2) Título em inglês: procura a edição em português (Google Books/
+  //    Open Library filtrados) do mesmo autor e confirma na livraria.
+  if (!found) {
+    let results = [];
+    try {
+      results = await searchBooksPt(g.authors ? `${g.title} ${g.authors.split(',')[0]}` : g.title);
+    } catch { /* sem fonte: descarta */ }
+    const sn = surname(g.authors);
+    for (const r of results.slice(0, 6)) {
+      if (sn && surname(r.authors) && surname(r.authors) !== sn) continue;
+      if (normRec(r.title) === normRec(g.title)) continue; // mesmo título: já tentado
+      found = await brEdition(r.title, r.authors || g.authors);
+      if (found) break;
+    }
+  }
+  if (!found) return null; // sem edição pt-BR confirmada: não exibe
+  const authors = clean(found.authors, 300) || clean(g.authors, 300);
+  return {
+    title: clean(found.product_name, 300),
+    authors,
+    reason: reasonPt(g.reason, authors),
+    cover_url: found.cover_url || g.cover_url || null,
+    description: clean(found.description, 4000) || clean(g.description, 4000),
+  };
+}
+
+async function localizeSavedRecommendations(userId) {
+  // Converte/limpa recomendações antigas gravadas em inglês: as que têm
+  // edição brasileira são reescritas com o título pt-BR; as demais somem.
+  const pending = db.prepare(
+    'SELECT * FROM recommendations WHERE user_id = ? AND dismissed = 0 AND br_checked = 0')
+    .all(userId);
+  for (const rec of pending) {
+    let localized = null;
+    try { localized = await localizeRecommendation(rec); } catch { localized = null; }
+    if (localized) {
+      db.prepare(`UPDATE recommendations SET title = ?, authors = ?, reason = ?,
+        cover_url = ?, description = ?, br_checked = 1 WHERE id = ?`)
+        .run(localized.title, localized.authors, localized.reason,
+          localized.cover_url, localized.description, rec.id);
+    } else {
+      db.prepare('UPDATE recommendations SET dismissed = 1, br_checked = 1 WHERE id = ?').run(rec.id);
+    }
+  }
+}
+
+const listRecommendations = (userId) => db.prepare(
+  'SELECT * FROM recommendations WHERE user_id = ? AND dismissed = 0 ORDER BY id DESC').all(userId);
+
+app.get('/api/recommendations', requireAuth, async (req, res) => {
+  try { await localizeSavedRecommendations(req.user.id); } catch { /* mantém o que há */ }
+  res.json({ recommendations: listRecommendations(req.user.id) });
 });
 
 app.post('/api/recommendations/:id/dismiss', requireAuth, (req, res) => {
@@ -424,7 +527,7 @@ async function aiRecommendations(books) {
       model: process.env.OPENAI_MODEL || 'gpt-4o-mini',
       response_format: { type: 'json_object' },
       messages: [
-        { role: 'system', content: 'Você recomenda livros com edição em português brasileiro. Responda só JSON: {"recommendations":[{"title":"","authors":"","reason":""}]} com 6 itens, título e motivo em pt-BR.' },
+        { role: 'system', content: 'Você recomenda somente livros com edição publicada em português brasileiro. Responda só JSON: {"recommendations":[{"title":"","authors":"","reason":""}]} com 10 itens. O título deve ser EXATAMENTE o título da edição brasileira (nunca o título original em inglês) e o motivo em pt-BR.' },
         { role: 'user', content: `Livros que a pessoa leu/gostou: ${liked || 'nenhum ainda'}. NÃO recomende nenhum destes (já tem ou já quer): ${owned}` },
       ],
     }),
@@ -435,23 +538,26 @@ async function aiRecommendations(books) {
 }
 
 async function heuristicRecommendations(books) {
-  // Sem chave de IA: sugere outros livros dos autores/assuntos mais presentes.
+  // Sem chave de IA: sugere outros livros dos autores mais presentes
+  // (assuntos costumam vir em inglês e poluem a busca; autor é seguro).
+  // Os candidatos ainda passam pela confirmação de edição brasileira.
   const counts = new Map();
   for (const b of books) {
     for (const a of b.authors.split(',').map((s) => s.trim()).filter(Boolean)) {
-      counts.set(a, (counts.get(a) || 0) + 2);
+      counts.set(a, (counts.get(a) || 0) + 1);
     }
-    for (const s of JSON.parse(b.subjects || '[]')) counts.set(s, (counts.get(s) || 0) + 1);
   }
-  const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k]) => k);
+  const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k]) => k);
   const out = [];
-  for (const term of top) {
+  for (const author of top) {
     let results = [];
-    try { results = await searchBooksPt(term); } catch { continue; }
+    try { results = await searchBooksPt(author); } catch { continue; }
     for (const r of results) {
-      out.push({ ...r, reason: `Porque você tem livros de ${term} na sua lista.` });
-      if (out.length >= 12) break;
+      if (surname(r.authors) !== surname(author)) continue;
+      out.push({ ...r, reason: `Porque você tem livros de ${author} na sua lista.` });
+      if (out.length >= 24) break;
     }
+    if (out.length >= 24) break;
   }
   return out;
 }
@@ -459,8 +565,7 @@ async function heuristicRecommendations(books) {
 app.post('/api/recommendations/generate', requireAuth, async (req, res) => {
   const books = db.prepare('SELECT * FROM books WHERE user_id = ?').all(req.user.id);
   if (!books.length) return res.status(400).json({ error: 'Adicione alguns livros primeiro para gerar sugestões.' });
-  const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-  const excluded = new Set(books.map((b) => norm(b.title))); // já tem ou já está na lista
+  const excluded = new Set(books.map((b) => normRec(b.title))); // já tem ou já está na lista
   let generated;
   try {
     generated = (await aiRecommendations(books)) ?? (await heuristicRecommendations(books));
@@ -468,21 +573,40 @@ app.post('/api/recommendations/generate', requireAuth, async (req, res) => {
     try { generated = await heuristicRecommendations(books); }
     catch { return res.status(502).json({ error: 'Não consegui gerar recomendações agora.' }); }
   }
+  // Confirma a edição brasileira de cada candidata (título/motivo em pt-BR);
+  // descarta as sem edição confirmada e as que ele já tem/quer.
+  const fresh = [];
   const seen = new Set();
-  const fresh = generated.filter((g) => {
-    const t = norm(g.title);
-    if (!t || excluded.has(t) || seen.has(t)) return false;
-    seen.add(t);
+  const preSeen = new Set();
+  const queue = generated.filter((g) => {
+    if (!g?.title) return false;
+    const t = normRec(g.title);
+    if (excluded.has(t) || preSeen.has(t)) return false;
+    preSeen.add(t);
     return true;
-  }).slice(0, 6);
+  });
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    while (queue.length && fresh.length < 6) {
+      const g = queue.shift();
+      let localized = null;
+      try { localized = await localizeRecommendation(g); } catch { localized = null; }
+      if (!localized) continue;
+      const t = normRec(localized.title);
+      if (!t || excluded.has(t) || seen.has(t)) continue;
+      // Exclui também se o título brasileiro é variação de um que ele já tem.
+      if ([...excluded].some((e) => e.length > 8 && (t.startsWith(e) || e.startsWith(t)))) continue;
+      seen.add(t);
+      fresh.push(localized);
+    }
+  }));
   const insert = db.prepare(
-    'INSERT INTO recommendations (user_id, title, authors, reason, cover_url, description) VALUES (?,?,?,?,?,?)');
-  for (const g of fresh) {
-    insert.run(req.user.id, clean(g.title, 300), clean(g.authors, 300), clean(g.reason, 500), g.cover_url || null, clean(g.description, 4000));
+    `INSERT INTO recommendations (user_id, title, authors, reason, cover_url, description, br_checked)
+     VALUES (?,?,?,?,?,?,1)`);
+  for (const g of fresh.slice(0, 6)) {
+    insert.run(req.user.id, g.title, g.authors, g.reason, g.cover_url, g.description);
   }
-  const rows = db.prepare(
-    'SELECT * FROM recommendations WHERE user_id = ? AND dismissed = 0 ORDER BY id DESC').all(req.user.id);
-  res.json({ recommendations: rows, generated: fresh.length });
+  try { await localizeSavedRecommendations(req.user.id); } catch { /* novas já estão ok */ }
+  res.json({ recommendations: listRecommendations(req.user.id), generated: Math.min(fresh.length, 6) });
 });
 
 
@@ -504,7 +628,10 @@ async function vtexLookup(host, title) {
     const words = nt.split(' ').filter((w) => w.length > 2);
     return words.filter((w) => np.includes(w)).length / Math.max(words.length, 1);
   };
-  const best = products.map((p) => [score(p), p]).sort((a, b) => b[0] - a[0])[0];
+  const langOf = (p) => String((Array.isArray(p.Idioma) ? p.Idioma[0] : p.Idioma) || '');
+  const pt = products.filter((p) => /portug/i.test(langOf(p)));
+  const pool = pt.length ? pt : products;
+  const best = pool.map((p) => [score(p), p]).sort((a, b) => b[0] - a[0])[0];
   if (!best || best[0] < 0.6) return null;
   const prod = best[1];
   const item = prod.items?.[0];
@@ -514,6 +641,8 @@ async function vtexLookup(host, title) {
     return Array.isArray(v) ? v[0] : v;
   };
   return {
+    product_name: prod.productName || '',
+    language: langOf(prod),
     cover_url: item?.images?.[0]?.imageUrl || null,
     description: String(prod.description || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 4000),
     price_cents: offer?.Price > 0 ? Math.round(offer.Price * 100) : null,
