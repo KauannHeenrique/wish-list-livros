@@ -1,14 +1,26 @@
 'use strict';
+/* Wish List de Livros — porte fiel do app Muse para o site standalone */
 const $ = (s) => document.querySelector(s);
 const brl = (cents) => cents == null ? '' :
-  (cents / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  'R$ ' + (cents / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const ICON = {
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+  check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
+  bookOpen: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>',
+  tag: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12.6 2.6 21.4 11.4a2 2 0 0 1 0 2.8l-7.2 7.2a2 2 0 0 1-2.8 0L2.6 12.6A2 2 0 0 1 2 11.2V4a2 2 0 0 1 2-2h7.2a2 2 0 0 1 1.4.6z"/><circle cx="7.5" cy="7.5" r="1"/></svg>',
+  x: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>',
+};
 
 let user = null;
 let books = [];
 let tab = 'want';
+let sortMode = 'priority';
 let recommendations = null; // só aparece depois de clicar em gerar
+let enrichTried = false;
+let filter = 'all';
 
 async function api(path, options = {}) {
   const r = await fetch(path, {
@@ -21,6 +33,22 @@ async function api(path, options = {}) {
   return data;
 }
 
+let toastTimer = null;
+function toast(msg) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 3400);
+}
+
+// ---------- tema ----------
+$('#theme-btn').addEventListener('click', () => {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem('livros-theme', next);
+});
+
 // ---------- autenticação ----------
 let registerMode = false;
 $('#auth-toggle').addEventListener('click', () => {
@@ -29,10 +57,12 @@ $('#auth-toggle').addEventListener('click', () => {
   $('#auth-submit').textContent = registerMode ? 'Criar conta' : 'Entrar';
   $('#name-field').hidden = !registerMode;
   $('#auth-toggle').textContent = registerMode ? 'Já tem conta? Entrar' : 'Não tem conta? Criar conta';
+  $('#auth-error').hidden = true;
 });
 $('#auth-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const f = new FormData(e.target);
+  $('#auth-submit').disabled = true;
   try {
     const { user: u } = await api(registerMode ? '/api/register' : '/api/login', {
       method: 'POST',
@@ -43,8 +73,39 @@ $('#auth-form').addEventListener('submit', async (e) => {
   } catch (err) {
     $('#auth-error').textContent = err.message;
     $('#auth-error').hidden = false;
+  } finally {
+    $('#auth-submit').disabled = false;
   }
 });
+$('#logout').addEventListener('click', async () => {
+  await api('/api/logout', { method: 'POST' }).catch(() => {});
+  location.reload();
+});
+
+async function enterApp() {
+  $('#auth').hidden = true;
+  $('#app').hidden = false;
+  $('#account-name').textContent = user.name || user.email;
+  $('#avatar').textContent = (user.name || user.email || '?').trim().charAt(0).toUpperCase();
+  await loadBooks();
+  maybeEnrich();
+}
+async function loadBooks() {
+  books = (await api('/api/books')).books;
+  render();
+}
+// capas/sinopses que faltam (ex.: livros importados) são buscadas sozinhas
+async function maybeEnrich() {
+  if (enrichTried) return;
+  if (!books.some((b) => !b.cover_url || !b.description)) return;
+  enrichTried = true;
+  try {
+    const r = await api('/api/books/enrich', { method: 'POST' });
+    if (r.enriched) { books = r.books; render(); }
+  } catch { /* capa tipográfica resolve */ }
+}
+
+// ---------- importar JSON ----------
 $('#import-btn').addEventListener('click', () => $('#import-file').click());
 $('#import-file').addEventListener('change', async (e) => {
   const file = e.target.files[0];
@@ -54,101 +115,238 @@ $('#import-file').addEventListener('change', async (e) => {
     const data = JSON.parse(await file.text());
     const r = await api('/api/books/import', { method: 'POST', body: data });
     await loadBooks();
-    alert(`Importação concluída: ${r.imported} livro(s) adicionado(s)` +
-      (r.skipped ? `, ${r.skipped} já estava(m) na sua lista e foi(ram) ignorado(s).` : '.'));
+    toast(`Importação concluída: ${r.imported} livro(s) adicionado(s)` +
+      (r.skipped ? `, ${r.skipped} já estava(m) na lista.` : '.'));
+    enrichTried = false;
+    maybeEnrich();
   } catch (err) {
-    alert('Não consegui importar: ' + err.message);
+    toast('Não consegui importar: ' + err.message);
   }
 });
-$('#logout').addEventListener('click', async () => {
-  await api('/api/logout', { method: 'POST' });
-  location.reload();
-});
 
-async function enterApp() {
-  $('#auth').hidden = true;
-  $('#app').hidden = false;
-  $('#userbar').hidden = false;
-  $('#username').textContent = user.name || user.email;
-  await loadBooks();
-}
-async function loadBooks() {
-  books = (await api('/api/books')).books;
-  render();
-}
-
-// ---------- ordenação: séries numeradas em sequência (Rangers 1..15) ----------
-function seriesKey(title) {
+// ---------- ordenação (séries em sequência; Rangers 1–15 em ordem de leitura) ----------
+function seriesInfo(title) {
+  const t = title.toLowerCase();
+  if (t.includes('rangers')) {
+    let m = t.match(/a origem\s*(\d+)/);
+    if (m) return ['rangers', Number(m[1])];                    // Origem 1–2 → leitura 1–2
+    if (t.includes('clã da raposa') || t.includes('cla da raposa')) return ['rangers', 15];
+    m = t.match(/rangers\s*(\d+)/);
+    if (m) return ['rangers', Number(m[1]) + 2];               // Rangers 1–12 → leitura 3–14
+    return ['rangers', 99];
+  }
   const m = title.match(/^(.*?)[\s:.-]*(\d+)\s*[-–—:]/) || title.match(/^(.*?)\s(\d+)$/);
-  return m ? [m[1].trim().toLowerCase(), Number(m[2])] : [title.toLowerCase(), 0];
+  return m ? [m[1].trim().toLowerCase(), Number(m[2])] : [t, 0];
 }
+const PRIORITY_ORDER = { high: 0, medium: 1, low: 2 };
 function sortBooks(list) {
-  return [...list].sort((a, b) => {
-    const [sa, na] = seriesKey(a.title);
-    const [sb, nb] = seriesKey(b.title);
+  const bySeries = (a, b) => {
+    const [sa, na] = seriesInfo(a.title);
+    const [sb, nb] = seriesInfo(b.title);
     return sa.localeCompare(sb, 'pt-BR') || na - nb ||
       a.title.localeCompare(b.title, 'pt-BR', { numeric: true });
-  });
+  };
+  const sorted = [...list];
+  if (sortMode === 'recent') sorted.sort((a, b) => b.id - a.id);
+  else if (sortMode === 'price') sorted.sort((a, b) =>
+    (a.price_cents ?? Infinity) - (b.price_cents ?? Infinity) || bySeries(a, b));
+  else if (sortMode === 'title') sorted.sort(bySeries);
+  else sorted.sort((a, b) =>
+    (PRIORITY_ORDER[a.priority] ?? 3) - (PRIORITY_ORDER[b.priority] ?? 3) || bySeries(a, b));
+  return sorted;
 }
+$('#sort').addEventListener('change', (e) => { sortMode = e.target.value; render(); });
 
+// ---------- contadores (posse × leitura sobrepostos, como no app) ----------
+const counts = () => ({
+  want: books.filter((b) => b.possession === 'want').length,
+  owned: books.filter((b) => b.possession === 'owned').length,
+  read: books.filter((b) => b.reading === 'read').length,
+});
 const inTab = (b) =>
   tab === 'want' ? b.possession === 'want' :
   tab === 'owned' ? b.possession === 'owned' :
   tab === 'read' ? b.reading === 'read' : false;
 
 function coverHtml(b) {
-  return b.cover_url
-    ? `<img src="${esc(b.cover_url)}" alt="Capa de ${esc(b.title)}" loading="lazy">`
-    : '<div class="no-cover">📖</div>';
+  if (b.cover_url) {
+    return `<div class="cover"><img src="${esc(b.cover_url)}" alt="Capa de ${esc(b.title)}" loading="lazy"
+      onerror="this.parentElement.innerHTML=window.__typoCover(this.dataset.t,this.dataset.a)"
+      data-t="${esc(b.title)}" data-a="${esc(b.authors)}"></div>`;
+  }
+  return `<div class="cover">${typoCover(b.title, b.authors)}</div>`;
+}
+const COVER_COLORS = ['#1d4d3b', '#7a3b2e', '#2e4a7a', '#6b4e12', '#4a2e6b', '#14532d', '#8a3324'];
+function typoCover(title, authors) {
+  let hash = 0;
+  for (const ch of String(title || '')) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  return `<div class="cover-typographic" style="--cover-bg:${COVER_COLORS[hash % COVER_COLORS.length]}">
+    <span class="ct-title">${esc(title)}</span>
+    <span class="ct-author">${esc(authors || '')}</span></div>`;
+}
+window.__typoCover = typoCover;
+
+function chipsHtml(b) {
+  const chips = [];
+  if (tab === 'want') {
+    chips.push('<span class="chip">A comprar</span>');
+    if (b.reading === 'read') chips.push('<span class="chip read">Já li</span>');
+    if (b.reading === 'reading') chips.push('<span class="chip reading">Lendo</span>');
+    if (b.priority === 'high') chips.push('<span class="chip priority-high">★ quero muito</span>');
+  } else if (tab === 'owned') {
+    chips.push(`<span class="chip">${b.reading === 'reading' ? 'Lendo' : b.reading === 'read' ? 'Lido' : 'Na estante'}</span>`);
+  } else if (tab === 'read') {
+    chips.push(`<span class="chip">${b.possession === 'owned' ? 'Tenho' : b.possession === 'want' ? 'A comprar' : 'Não tenho'}</span>`);
+  }
+  return chips.length ? `<div class="chips">${chips.join('')}</div>` : '';
+}
+function metaLine(b) {
+  return [b.authors, b.year, b.pages ? `${b.pages} págs.` : '']
+    .filter(Boolean).join(' · ');
 }
 function starsHtml(rating) {
-  return rating ? `<div class="stars">${'★'.repeat(rating)}${'☆'.repeat(5 - rating)}</div>` : '';
+  return rating ? `<div class="stars" aria-label="Nota ${rating} de 5">${'★'.repeat(rating)}${'☆'.repeat(5 - rating)}</div>` : '';
+}
+function storeName(b) {
+  if (b.store_name) return b.store_name;
+  if (!b.store_url) return '';
+  try { return new URL(b.store_url).hostname.replace(/^www\./, ''); } catch { return ''; }
 }
 
+function bookCard(b) {
+  const showPrice = tab === 'want' && b.price_cents != null;
+  const progress = b.reading === 'reading' && b.current_page && b.pages
+    ? `<p class="meta">pág. ${b.current_page} de ${b.pages} (${Math.round(b.current_page / b.pages * 100)}%)</p>` : '';
+  return `
+  <article class="book" data-id="${b.id}" tabindex="0" role="button" aria-label="Abrir ${esc(b.title)}">
+    ${coverHtml(b)}
+    <div class="book-main">
+      <h3>${esc(b.title)}</h3>
+      <p class="meta">${esc(metaLine(b) || 'Autor desconhecido')}</p>
+      ${chipsHtml(b)}
+      ${showPrice ? `<div class="price-line"><span class="price">${brl(b.price_cents)}</span>
+        ${b.store_url ? `<a class="store" href="${esc(b.store_url)}" target="_blank" rel="noopener" data-stop>na ${esc(storeName(b))}</a>` : ''}</div>` : ''}
+      ${starsHtml(b.rating)}
+      ${progress}
+      ${b.reading === 'read' && b.review ? `<p class="reason">“${esc(b.review)}”</p>` : ''}
+      <div class="book-actions">
+        ${tab === 'owned' && b.reading === 'unread' ? `<button class="btn-chip" data-act="start-reading">Começar a ler</button>` : ''}
+        ${tab === 'owned' && b.reading !== 'read' ? `<button class="btn-chip primary" data-act="read">${ICON.bookOpen} Lido</button>` : ''}
+        ${tab === 'owned' && b.reading === 'read' ? `<button class="btn-chip" data-act="read">★ Avaliar</button>` : ''}
+        <span class="confirm-slot"></span>
+      </div>
+    </div>
+    <div class="book-side">
+      ${tab === 'want' ? `<label class="check-big" data-stop>
+        <input type="checkbox" data-act="bought"><span>Comprei</span></label>` : ''}
+      ${tab === 'read' ? `<label class="check-big" data-stop>
+        <input type="checkbox" data-act="own" ${b.possession === 'owned' ? 'checked' : ''}><span>Tenho</span></label>` : ''}
+      <button class="icon-btn" data-act="remove" title="Remover da estante" aria-label="Remover ${esc(b.title)}">${ICON.trash}</button>
+    </div>
+  </article>`;
+}
+
+const TAB_TITLES = { want: 'Livros a comprar', owned: 'Livros que eu tenho', read: 'Livros lidos' };
+const TAB_EMPTY = {
+  want: 'Nenhum livro a comprar por aqui. Busque acima para adicionar.',
+  owned: 'Sua estante está vazia. Marque “Comprei” num livro da lista ou adicione um que você já tem.',
+  read: 'Nenhum livro lido ainda. Dá para adicionar um lido mesmo sem ter o livro.',
+};
+
+const HERO_LABEL = {
+  want: 'Livros a comprar', owned: 'Livros que eu tenho',
+  read: 'Lidos', suggestions: 'Livros a comprar',
+};
+const TAB_HINT = {
+  want: 'Comprou algum? Marque Comprei que ele pula para Tenho.',
+  owned: 'Terminou um livro? Toque em Lido no card para avaliar — ele continua aqui em Tenho e aparece também em Lidos.',
+  read: 'Nem todo livro lido é seu: desmarque Tenho nos que você não tem (emprestado, biblioteca…) que eles saem da contagem de Tenho e ficam só aqui.',
+};
+function renderHero(c, wantTotal) {
+  const shelf = books.filter((b) => b.possession === 'owned' && b.reading === 'unread').length;
+  const readingOwned = books.filter((b) => b.possession === 'owned' && b.reading === 'reading').length;
+  const readOwned = books.filter((b) => b.possession === 'owned' && b.reading === 'read').length;
+  const readNotOwned = c.read - readOwned;
+  const noPrice = books.filter((b) => b.possession === 'want' && b.price_cents == null).length;
+  const rated = books.filter((b) => b.rating);
+  const avg = rated.length ? rated.reduce((sum, b) => sum + b.rating, 0) / rated.length : null;
+  $('#hero-label').textContent = HERO_LABEL[tab];
+  let big = ''; let sub = '';
+  if (tab === 'owned') {
+    big = c.owned ? `${c.owned} livro(s)` : 'Nenhum ainda';
+    sub = c.owned ? `${shelf} na estante · ${readingOwned} lendo · ${readOwned} já lidos`
+      : 'Marque Comprei num livro a comprar que ele vem pra cá.';
+  } else if (tab === 'read') {
+    big = c.read ? `${c.read} livro(s) lido(s)` : 'Nenhum ainda';
+    sub = c.read ? `${readOwned} você tem · ${readNotOwned} você não tem` +
+      (avg ? ` · média ${avg.toFixed(1).replace('.', ',')} estrela(s)` : '')
+      : 'Marque um livro como lido — tendo ele ou não.';
+  } else {
+    big = c.want ? brl(wantTotal) : 'Vazio por enquanto';
+    sub = c.want ? `${c.want} livro(s) para comprar` +
+      (noPrice ? ` · ${noPrice} sem preço anotado` : ' · anote o preço tocando no livro')
+      : 'Busque um livro abaixo para começar sua lista.';
+  }
+  $('#hero-big').textContent = big;
+  $('#hero-sub').textContent = sub;
+  $('#hero-right').innerHTML =
+    `${c.owned} que eu tenho<br>${c.read} lido(s)` +
+    (tab !== 'want' && tab !== 'suggestions' && c.want
+      ? `<br>${c.want} a comprar · ${brl(wantTotal)}` : '');
+}
+function renderFilters(c) {
+  const box = $('#filters');
+  let options = [];
+  if (tab === 'owned') {
+    const shelf = books.filter((b) => b.possession === 'owned' && b.reading === 'unread').length;
+    const reading = books.filter((b) => b.possession === 'owned' && b.reading === 'reading').length;
+    const read = books.filter((b) => b.possession === 'owned' && b.reading === 'read').length;
+    options = [['all', `Todos (${c.owned})`], ['shelf', `Na estante (${shelf})`],
+               ['reading', `Lendo (${reading})`], ['read', `Já lidos (${read})`]];
+  } else if (tab === 'read' && c.read) {
+    const own = books.filter((b) => b.reading === 'read' && b.possession === 'owned').length;
+    options = [['all', `Todos (${c.read})`], ['own', `Tenho (${own})`], ['notown', `Não tenho (${c.read - own})`]];
+  }
+  box.innerHTML = options.map(([value, label]) =>
+    `<button class="filter-pill ${filter === value ? 'active' : ''}" data-filter="${value}">${label}</button>`).join('');
+  box.querySelectorAll('[data-filter]').forEach((btn) =>
+    btn.addEventListener('click', () => { filter = btn.dataset.filter; render(); }));
+  $('#tab-hint').textContent = TAB_HINT[tab] || '';
+}
+const inFilter = (b) =>
+  filter === 'all' ? true :
+  filter === 'shelf' ? b.reading === 'unread' :
+  filter === 'reading' ? b.reading === 'reading' :
+  filter === 'read' ? b.reading === 'read' :
+  filter === 'own' ? b.possession === 'owned' :
+  filter === 'notown' ? b.possession !== 'owned' : true;
+
 function render() {
-  $('#count-want').textContent = books.filter((b) => b.possession === 'want').length;
-  $('#count-owned').textContent = books.filter((b) => b.possession === 'owned').length;
-  $('#count-read').textContent = books.filter((b) => b.reading === 'read').length;
-  document.querySelectorAll('.tabs button').forEach((btn) =>
-    btn.classList.toggle('active', btn.dataset.tab === tab));
+  const c = counts();
+  $('#count-want').textContent = c.want || '';
+  $('#count-owned').textContent = c.owned || '';
+  $('#count-read').textContent = c.read || '';
+  const wantTotal = books.filter((b) => b.possession === 'want')
+    .reduce((sum, b) => sum + (b.price_cents || 0), 0);
+  renderHero(c, wantTotal);
+  document.querySelectorAll('.tab').forEach((btn) => {
+    const active = btn.dataset.tab === tab;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active);
+  });
 
   const isSuggestions = tab === 'suggestions';
   $('#suggestions').hidden = !isSuggestions;
-  $('#list').hidden = isSuggestions;
-  $('#empty').hidden = true;
-  $('#total').hidden = true;
+  $('#list-section').hidden = isSuggestions;
+  $('#add-box').hidden = isSuggestions;
   if (isSuggestions) return renderRecommendations();
 
-  const list = sortBooks(books.filter(inTab));
-  if (tab === 'want') {
-    const total = list.reduce((sum, b) => sum + (b.price_cents || 0), 0);
-    $('#total').textContent = `Total da lista: ${brl(total)}`;
-    $('#total').hidden = !list.length;
-  }
-  $('#empty').textContent = {
-    want: 'Nenhum livro a comprar. Busque acima para adicionar.',
-    owned: 'Você ainda não marcou nenhum livro como seu.',
-    read: 'Nenhum livro lido ainda. Você pode adicionar um lido mesmo sem ter o livro.',
-  }[tab];
+  renderFilters(c);
+  const list = sortBooks(books.filter(inTab).filter(inFilter));
+  $('#list-title').textContent = TAB_TITLES[tab];
+  $('#empty').textContent = TAB_EMPTY[tab];
   $('#empty').hidden = list.length > 0;
-
-  $('#list').innerHTML = list.map((b) => `
-    <article class="book" data-id="${b.id}">
-      ${coverHtml(b)}
-      <div>
-        <h3>${esc(b.title)}</h3>
-        <p class="authors">${esc(b.authors)}</p>
-        ${tab === 'want' && b.price_cents != null ? `<span class="price">${brl(b.price_cents)}</span>` : ''}
-        ${starsHtml(b.rating)}
-        <div class="actions">
-          ${tab === 'want' ? `<button data-act="bought">✓ Comprei</button>` : ''}
-          ${tab === 'owned' ? `<button data-act="read">Lido</button>` : ''}
-          ${tab === 'read' ? `<label style="margin:0"><input type="checkbox" data-act="own" ${b.possession === 'owned' ? 'checked' : ''} style="width:auto"> Tenho</label>` : ''}
-          <button data-act="detail">Detalhes</button>
-          <button data-act="remove" title="Remover">🗑</button>
-        </div>
-      </div>
-    </article>`).join('');
+  $('#list').innerHTML = list.map(bookCard).join('');
 }
 
 async function patchBook(id, fields) {
@@ -157,70 +355,166 @@ async function patchBook(id, fields) {
   render();
   return book;
 }
+async function removeBook(book) {
+  await api(`/api/books/${book.id}`, { method: 'DELETE' });
+  books = books.filter((b) => b.id !== book.id);
+  render();
+  toast(`“${book.title}” removido da estante.`);
+}
+
+document.querySelectorAll('.tab').forEach((btn) =>
+  btn.addEventListener('click', () => { tab = btn.dataset.tab; filter = 'all'; render(); }));
 
 $('#list').addEventListener('click', async (e) => {
   const card = e.target.closest('.book');
   if (!card) return;
   const book = books.find((b) => b.id === Number(card.dataset.id));
-  const act = e.target.dataset.act;
-  if (!act || act === 'detail') return openDetail(book);
-  if (act === 'bought') patchBook(book.id, { possession: 'owned' });
-  if (act === 'read') openDetail(book, { focusRating: true });
-  if (act === 'remove' && confirm(`Remover “${book.title}” da sua estante?`)) {
-    await api(`/api/books/${book.id}`, { method: 'DELETE' });
-    books = books.filter((b) => b.id !== book.id);
-    render();
+  if (!book) return;
+  const actEl = e.target.closest('[data-act]');
+  const act = actEl?.dataset.act;
+  if (act === 'remove') {
+    e.stopPropagation();
+    const slot = card.querySelector('.confirm-slot');
+    slot.innerHTML = `<span class="confirm-remove">Remover?
+      <button class="btn-chip danger" data-confirm-remove>Sim, remover</button>
+      <button class="btn-chip" data-cancel-remove>Cancelar</button></span>`;
+    actEl.hidden = true;
+    slot.querySelector('[data-confirm-remove]').addEventListener('click', (ev) => {
+      ev.stopPropagation(); removeBook(book);
+    });
+    slot.querySelector('[data-cancel-remove]').addEventListener('click', (ev) => {
+      ev.stopPropagation(); render();
+    });
+    return;
+  }
+  if (act === 'read') { e.stopPropagation(); return openDetail(book, { focusRating: true }); }
+  if (act === 'start-reading') {
+    e.stopPropagation();
+    await patchBook(book.id, { reading: 'reading' });
+    toast(`Boa leitura de “${book.title}”!`);
+    return;
+  }
+  if (e.target.closest('[data-stop]')) return; // checkbox Comprei/Tenho trata no change
+  openDetail(book);
+});
+$('#list').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  const card = e.target.closest('.book');
+  if (card && e.target === card) {
+    const book = books.find((b) => b.id === Number(card.dataset.id));
+    if (book) openDetail(book);
   }
 });
-$('#list').addEventListener('change', (e) => {
-  if (e.target.dataset.act !== 'own') return;
+$('#list').addEventListener('change', async (e) => {
   const card = e.target.closest('.book');
-  patchBook(Number(card.dataset.id), { possession: e.target.checked ? 'owned' : 'none' });
+  if (!card) return;
+  const book = books.find((b) => b.id === Number(card.dataset.id));
+  if (e.target.dataset.act === 'bought' && e.target.checked) {
+    await patchBook(book.id, { possession: 'owned' });
+    toast(`“${book.title}” foi para Livros que eu tenho.`);
+  }
+  if (e.target.dataset.act === 'own') {
+    await patchBook(book.id, { possession: e.target.checked ? 'owned' : 'none' });
+  }
 });
 
-document.querySelectorAll('.tabs button').forEach((btn) =>
-  btn.addEventListener('click', () => { tab = btn.dataset.tab; render(); }));
-
-// ---------- detalhe / avaliação ----------
+// ---------- detalhe do livro ----------
 let detailBook = null;
 let detailRating = 0;
+
+function offersHtml(offers, cheapest) {
+  return `<ul class="offers">${offers.map((o) => `
+    <li class="${o.store === cheapest ? 'cheapest' : ''}">
+      <a href="${esc(o.url)}" target="_blank" rel="noopener">${esc(o.store)}</a>
+      <span class="offer-price">
+        ${o.price_cents != null ? `<span class="price">${brl(o.price_cents)}</span>` : '<span class="see-store">ver no site</span>'}
+        ${o.store === cheapest ? '<span class="tag-cheapest">mais em conta</span>' : ''}
+      </span>
+    </li>`).join('')}</ul>`;
+}
+async function loadOffers(box, title, authors) {
+  box.innerHTML = '<p class="hint">Consultando lojas confiáveis…</p>';
+  try {
+    const { offers, cheapest } = await api(
+      `/api/prices?title=${encodeURIComponent(title)}&authors=${encodeURIComponent(authors || '')}`);
+    box.innerHTML = offersHtml(offers, cheapest);
+  } catch (err) {
+    box.innerHTML = `<p class="error">${esc(err.message)}</p>`;
+  }
+}
+
 function openDetail(book, { focusRating = false } = {}) {
   detailBook = book;
   detailRating = book.rating || 0;
+  const reading = focusRating && book.reading !== 'read' ? 'read' : book.reading;
   $('#detail-body').innerHTML = `
-    ${book.cover_url ? `<img class="cover" src="${esc(book.cover_url)}" alt="">` : ''}
-    <h2>${esc(book.title)}</h2>
-    <p class="authors">${esc(book.authors)}</p>
-    ${book.price_cents != null ? `<p class="price">${brl(book.price_cents)}</p>` : ''}
-    <p>${esc(book.description || 'Sem descrição salva para este livro.')}</p>
-    <div style="clear:both"></div>
-    <label>Posse
-      <select id="d-possession">
-        <option value="want" ${book.possession === 'want' ? 'selected' : ''}>A comprar</option>
-        <option value="owned" ${book.possession === 'owned' ? 'selected' : ''}>Tenho</option>
-        <option value="none" ${book.possession === 'none' ? 'selected' : ''}>Não tenho</option>
-      </select>
-    </label>
-    <label>Leitura
-      <select id="d-reading">
-        <option value="unread" ${book.reading === 'unread' ? 'selected' : ''}>Não li</option>
-        <option value="reading" ${book.reading === 'reading' ? 'selected' : ''}>Lendo</option>
-        <option value="read" ${book.reading === 'read' || focusRating ? 'selected' : ''}>Lido</option>
-      </select>
-    </label>
-    <h3>Sua avaliação</h3>
-    <div class="rate" id="d-stars">${[1, 2, 3, 4, 5].map((n) =>
-      `<button type="button" data-n="${n}" class="${n <= detailRating ? 'on' : ''}">★</button>`).join('')}</div>
-    <label>O que você achou?
-      <textarea id="d-review" rows="3">${esc(book.review)}</textarea>
-    </label>
-    <h3>Comparar preços</h3>
-    <div id="d-offers"><button id="d-prices" class="primary">Ver preços nas lojas</button></div>
-    <p style="display:flex;gap:8px;flex-wrap:wrap">
-      <button id="d-save" class="primary">Salvar</button>
-      <button id="d-remove">Remover da estante</button>
-    </p>`;
-  $('#detail').showModal();
+    <div class="detail-head">
+      ${coverHtml(book)}
+      <div>
+        <h2>${esc(book.title)}</h2>
+        ${metaLine(book) ? `<p class="meta">${esc(metaLine(book))}</p>` : ''}
+        ${chipsHtml(book)}
+        ${book.price_cents != null ? `<div class="price-line"><span class="price">${brl(book.price_cents)}</span>
+          ${storeName(book) ? `<span class="store">${esc(storeName(book))}</span>` : ''}</div>` : ''}
+        ${starsHtml(book.rating)}
+        ${book.store_url ? `<p style="margin:10px 0 0"><a href="${esc(book.store_url)}" target="_blank" rel="noopener">Abrir na loja</a></p>` : ''}
+      </div>
+    </div>
+    ${book.description
+      ? `<p class="synopsis">${esc(book.description)}</p>`
+      : '<p class="synopsis hint">Sem descrição salva para este livro ainda.</p>'}
+    <div class="detail-section">
+      <h3>Minha estante</h3>
+      <div class="form-row">
+        <label>Posse
+          <select id="d-possession">
+            <option value="want" ${book.possession === 'want' ? 'selected' : ''}>A comprar</option>
+            <option value="owned" ${book.possession === 'owned' ? 'selected' : ''}>Tenho</option>
+            <option value="none" ${book.possession === 'none' ? 'selected' : ''}>Não tenho</option>
+          </select>
+        </label>
+        <label>Leitura
+          <select id="d-reading">
+            <option value="unread" ${reading === 'unread' ? 'selected' : ''}>Não li</option>
+            <option value="reading" ${reading === 'reading' ? 'selected' : ''}>Lendo</option>
+            <option value="read" ${reading === 'read' ? 'selected' : ''}>Lido</option>
+          </select>
+        </label>
+      </div>
+      <div class="form-row">
+        <label>Prioridade
+          <select id="d-priority">
+            <option value="" ${!book.priority ? 'selected' : ''}>Sem prioridade</option>
+            <option value="high" ${book.priority === 'high' ? 'selected' : ''}>Alta</option>
+            <option value="medium" ${book.priority === 'medium' ? 'selected' : ''}>Média</option>
+            <option value="low" ${book.priority === 'low' ? 'selected' : ''}>Baixa</option>
+          </select>
+        </label>
+        <label>Página atual
+          <input id="d-page" type="number" min="0" value="${book.current_page ?? ''}" placeholder="0">
+        </label>
+      </div>
+    </div>
+    <div class="detail-section" id="d-rating-section">
+      <h3>Sua avaliação</h3>
+      <div class="rate" id="d-stars" role="radiogroup" aria-label="Nota de 1 a 5">${[1, 2, 3, 4, 5].map((n) =>
+        `<button type="button" data-n="${n}" class="${n <= detailRating ? 'on' : ''}" aria-label="${n} estrela(s)">★</button>`).join('')}</div>
+      <label>O que você achou?
+        <textarea id="d-review" rows="3" placeholder="Sua resenha…">${esc(book.review)}</textarea>
+      </label>
+    </div>
+    <div class="detail-section">
+      <h3>Comparar preços</h3>
+      <div id="d-offers"><button id="d-prices" class="btn-chip">${ICON.tag} Ver preços nas lojas</button></div>
+    </div>
+    <div class="detail-actions">
+      <button id="d-save" class="btn-primary">${focusRating ? 'Marcar como lido e avaliar' : 'Salvar'}</button>
+      <button id="d-close-btn" class="btn-chip">Fechar</button>
+      <span class="spacer"></span>
+      <span id="d-remove-slot"><button id="d-remove" class="btn-chip danger">${ICON.trash} Remover da estante</button></span>
+    </div>`;
+  const dialog = $('#detail');
+  if (!dialog.open) dialog.showModal();
 
   $('#d-stars').addEventListener('click', (e) => {
     if (!e.target.dataset.n) return;
@@ -229,61 +523,71 @@ function openDetail(book, { focusRating = false } = {}) {
       b.classList.toggle('on', Number(b.dataset.n) <= detailRating));
   });
   $('#d-save').addEventListener('click', async () => {
+    const page = $('#d-page').value === '' ? null : Number($('#d-page').value);
     await patchBook(detailBook.id, {
       possession: $('#d-possession').value,
       reading: $('#d-reading').value,
+      priority: $('#d-priority').value || null,
+      current_page: Number.isInteger(page) ? page : null,
       rating: detailRating || null,
       review: $('#d-review').value,
     });
-    $('#detail').close();
+    dialog.close();
+    toast('Livro atualizado.');
   });
-  $('#d-remove').addEventListener('click', async () => {
-    if (!confirm(`Remover “${detailBook.title}” da sua estante?`)) return;
-    await api(`/api/books/${detailBook.id}`, { method: 'DELETE' });
-    books = books.filter((b) => b.id !== detailBook.id);
-    $('#detail').close();
-    render();
+  $('#d-close-btn').addEventListener('click', () => dialog.close());
+  $('#d-remove').addEventListener('click', () => {
+    $('#d-remove-slot').innerHTML = `<span class="confirm-remove">Remover “${esc(detailBook.title)}”?
+      <button class="btn-chip danger" id="d-remove-yes">Sim, remover</button>
+      <button class="btn-chip" id="d-remove-no">Cancelar</button></span>`;
+    $('#d-remove-yes').addEventListener('click', async () => {
+      dialog.close();
+      await removeBook(detailBook);
+    });
+    $('#d-remove-no').addEventListener('click', () => openDetail(detailBook));
   });
-  $('#d-prices').addEventListener('click', async () => {
-    $('#d-offers').innerHTML = '<p class="hint">Consultando lojas…</p>';
-    try {
-      const { offers, cheapest } = await api(
-        `/api/prices?title=${encodeURIComponent(book.title)}&authors=${encodeURIComponent(book.authors)}`);
-      $('#d-offers').innerHTML = `<ul class="offers">${offers.map((o) => `
-        <li class="${o.store === cheapest ? 'cheapest' : ''}">
-          <a href="${esc(o.url)}" target="_blank" rel="noopener">${esc(o.store)}</a>
-          <span>${o.price_cents != null ? `<span class="price">${brl(o.price_cents)}</span>` : '<span class="hint">ver no site</span>'}
-          ${o.store === cheapest ? '<span class="tag">mais em conta</span>' : ''}</span>
-        </li>`).join('')}</ul>`;
-    } catch (err) {
-      $('#d-offers').innerHTML = `<p class="error">${esc(err.message)}</p>`;
-    }
-  });
-  if (focusRating) $('#d-stars').scrollIntoView({ behavior: 'smooth' });
+  $('#d-prices').addEventListener('click', () => loadOffers($('#d-offers'), book.title, book.authors));
+  if (focusRating) {
+    setTimeout(() => $('#d-rating-section').scrollIntoView({ behavior: 'smooth', block: 'center' }), 60);
+  }
 }
 $('#detail-close').addEventListener('click', () => $('#detail').close());
+$('#detail').addEventListener('click', (e) => {
+  if (e.target === e.currentTarget) e.currentTarget.close();
+});
 
 // ---------- busca (só português) ----------
+function savedTag(r) {
+  if (!r.saved) return null;
+  if (r.saved.possession === 'owned') return 'Você já tem';
+  if (r.saved.reading === 'read') return 'Já lido';
+  return 'Na lista';
+}
 async function doSearch() {
   const q = $('#search').value.trim();
   if (!q) return;
-  $('#search-hint').textContent = 'Buscando edições em português…';
+  const hint = $('#search-hint');
+  hint.hidden = false;
+  hint.textContent = 'Buscando edições em português…';
+  $('#search-btn').disabled = true;
   try {
     const { results } = await api(`/api/search?q=${encodeURIComponent(q)}`);
-    $('#search-hint').textContent = results.length ? '' : 'Nada encontrado em português para essa busca.';
+    hint.textContent = results.length ? '' : 'Nada encontrado em português para essa busca.';
+    hint.hidden = !hint.textContent;
     $('#search-results').innerHTML = results.map((r, i) => `
-      <article class="book">
+      <article class="book" data-result="${i}">
         ${coverHtml(r)}
-        <div>
+        <div class="book-main">
           <h3>${esc(r.title)}</h3>
-          <p class="authors">${esc(r.authors)}</p>
-          ${r.price_cents != null ? `<span class="price">${brl(r.price_cents)}</span>` : ''}
-          <div class="actions">
-            ${r.saved
-              ? `<span class="tag">${r.saved.possession === 'owned' ? 'Você já tem' : r.saved.reading === 'read' ? 'Já lido' : 'Na lista'}</span>`
-              : `<button data-add="${i}" data-mode="want">A comprar</button>
-                 <button data-add="${i}" data-mode="owned">Já tenho</button>
-                 <button data-add="${i}" data-mode="read">Já li (não tenho)</button>`}
+          ${metaLine(r) ? `<p class="meta">${esc(metaLine(r))}</p>` : ''}
+          ${r.price_cents != null ? `<div class="price-line"><span class="price">${brl(r.price_cents)}</span>
+            ${r.store_name ? `<span class="store">${esc(r.store_name)}</span>` : ''}</div>` : ''}
+          <div class="book-actions">
+            ${savedTag(r)
+              ? `<span class="chip">${savedTag(r)}</span>`
+              : `<button class="btn-chip primary" data-add="${i}" data-mode="want">A comprar</button>
+                 <button class="btn-chip" data-add="${i}" data-mode="owned">Já tenho</button>
+                 <button class="btn-chip" data-add="${i}" data-mode="read">Já li (não tenho)</button>`}
           </div>
         </div>
       </article>`).join('');
@@ -292,93 +596,166 @@ async function doSearch() {
       if (!btn) return;
       const r = results[Number(btn.dataset.add)];
       const mode = btn.dataset.mode;
+      btn.disabled = true;
       try {
         const { book } = await api('/api/books', {
           method: 'POST',
-          body: {
-            ...r,
-            possession: mode === 'read' ? 'none' : mode,
-            reading: mode === 'read' ? 'read' : 'unread',
-          },
+          body: { ...r, possession: mode === 'read' ? 'none' : mode,
+                  reading: mode === 'read' ? 'read' : 'unread' },
         });
         books.push(book);
-        btn.parentElement.innerHTML = '<span class="tag">Adicionado ✓</span>';
+        btn.parentElement.innerHTML = `<span class="chip">${ICON.check} Adicionado</span>`;
         render();
-      } catch (err) { alert(err.message); }
+        toast(`“${book.title}” adicionado.`);
+        enrichTried = false; maybeEnrich();
+      } catch (err) { toast(err.message); btn.disabled = false; }
     };
   } catch (err) {
-    $('#search-hint').textContent = err.message;
+    hint.textContent = err.message;
+    hint.hidden = false;
+  } finally {
+    $('#search-btn').disabled = false;
   }
 }
-$('#search-btn').addEventListener('click', doSearch);
-$('#search').addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
+$('#search-form').addEventListener('submit', (e) => { e.preventDefault(); doSearch(); });
 
-// ---------- sugestões ----------
+// ---------- importar por link ----------
+$('#link-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const url = $('#link-url').value.trim();
+  if (!url) return;
+  const btn = $('#link-btn');
+  btn.disabled = true;
+  btn.textContent = 'Importando…';
+  try {
+    const { book } = await api('/api/books/import-link', { method: 'POST', body: { url } });
+    books.push(book);
+    $('#link-url').value = '';
+    tab = 'want';
+    render();
+    toast(`“${book.title}” importado para A comprar.`);
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Importar';
+  }
+});
+
+// ---------- adicionar manualmente ----------
+$('#manual-toggle').addEventListener('click', () => {
+  const form = $('#manual-form');
+  form.hidden = !form.hidden;
+  if (!form.hidden) form.querySelector('[name=title]').focus();
+});
+$('#manual-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const priceRaw = String(f.get('price') || '').replace(/\./g, '').replace(',', '.');
+  const price = priceRaw ? Math.round(parseFloat(priceRaw) * 100) : null;
+  try {
+    const { book } = await api('/api/books', {
+      method: 'POST',
+      body: {
+        title: f.get('title'), authors: f.get('authors'),
+        price_cents: Number.isFinite(price) ? price : null,
+        priority: f.get('priority') || null,
+        possession: f.get('possession'), reading: f.get('reading'),
+      },
+    });
+    books.push(book);
+    e.target.reset();
+    e.target.hidden = true;
+    $('#manual-error').hidden = true;
+    tab = book.possession === 'owned' ? 'owned' : book.reading === 'read' ? 'read' : 'want';
+    render();
+    toast(`“${book.title}” adicionado.`);
+    enrichTried = false; maybeEnrich();
+  } catch (err) {
+    $('#manual-error').textContent = err.message;
+    $('#manual-error').hidden = false;
+  }
+});
+
+// ---------- sugestões (só ao clicar; comparador em cada uma) ----------
 function renderRecommendations() {
+  $('#suggestions-intro').textContent = books.length
+    ? `Baseado nos ${books.length} livro(s) da sua lista, com peso maior para os que você leu e avaliou bem. Só entram livros com edição em português, e os que você já tem ou já estão na sua lista de desejos ficam de fora.`
+    : 'Salve livros que você quer comprar — e principalmente marque os que já leu com nota — para eu recomendar os próximos.';
   const box = $('#rec-list');
-  if (recommendations === null) { box.innerHTML = ''; return; }
-  box.innerHTML = recommendations.length ? recommendations.map((r) => `
-    <article class="book">
+  if (recommendations === null) {
+    box.innerHTML = '';
+    $('#rec-empty').hidden = false;
+    return;
+  }
+  $('#rec-empty').hidden = recommendations.length > 0;
+  $('#rec-empty').textContent = 'Nenhuma sugestão nova por enquanto. Toque em Gerar mais recomendações mais tarde.';
+  box.innerHTML = recommendations.map((r) => `
+    <article class="book" data-rec="${r.id}">
       ${coverHtml(r)}
-      <div>
+      <div class="book-main">
         <h3>${esc(r.title)}</h3>
-        <p class="authors">${esc(r.authors)}</p>
-        <p class="hint">${esc(r.reason)}</p>
-        <div class="actions">
-          <button data-rec-add="${r.id}">A comprar</button>
-          <button data-rec-prices="${r.id}">Comparar preços</button>
-          <button data-rec-dismiss="${r.id}">Descartar</button>
+        ${r.authors ? `<p class="meta">${esc(r.authors)}</p>` : ''}
+        ${r.reason ? `<p class="reason">“${esc(r.reason)}”</p>` : ''}
+        <div class="offers-box">
+          <div class="offers-head"><span>Onde comprar</span>
+            <button class="btn-link" style="padding:0" data-rec-prices="${r.id}">Atualizar</button></div>
+          <div id="rec-offers-${r.id}"><p class="hint" style="margin:6px 0">Comparando preços nas lojas…</p></div>
         </div>
-        <div id="rec-offers-${r.id}"></div>
+        <div class="book-actions">
+          <button class="btn-chip primary" data-rec-add="${r.id}">+ A comprar</button>
+          <button class="btn-chip" data-rec-dismiss="${r.id}">Não é pra mim</button>
+        </div>
       </div>
-    </article>`).join('')
-    : '<p class="empty">Nenhuma sugestão nova. Clique em gerar de novo mais tarde.</p>';
+    </article>`).join('');
 }
 $('#generate').addEventListener('click', async () => {
-  $('#generate').disabled = true;
-  $('#generate').textContent = 'Gerando…';
+  const btn = $('#generate');
+  btn.disabled = true;
+  const original = btn.innerHTML;
+  btn.textContent = 'Pensando no seu gosto…';
   try {
     recommendations = (await api('/api/recommendations/generate', { method: 'POST' })).recommendations;
     renderRecommendations();
-  } catch (err) { alert(err.message); }
-  $('#generate').disabled = false;
-  $('#generate').textContent = 'Gerar recomendações';
+    for (const r of recommendations) {
+      const box = $(`#rec-offers-${r.id}`);
+      if (box) loadOffers(box, r.title, r.authors);
+    }
+  } catch (err) { toast(err.message); }
+  btn.disabled = false;
+  btn.innerHTML = original;
 });
 $('#rec-list').addEventListener('click', async (e) => {
-  const addId = e.target.dataset.recAdd;
-  const dismissId = e.target.dataset.recDismiss;
-  const pricesId = e.target.dataset.recPrices;
+  const addId = e.target.closest('[data-rec-add]')?.dataset.recAdd;
+  const dismissId = e.target.closest('[data-rec-dismiss]')?.dataset.recDismiss;
+  const pricesId = e.target.closest('[data-rec-prices]')?.dataset.recPrices;
   if (addId) {
     const r = recommendations.find((x) => x.id === Number(addId));
     try {
-      const { book } = await api('/api/books', { method: 'POST', body: { ...r, possession: 'want' } });
+      const { book } = await api('/api/books', {
+        method: 'POST',
+        body: { title: r.title, authors: r.authors, cover_url: r.cover_url,
+                description: r.description || '', possession: 'want' },
+      });
       books.push(book);
       await api(`/api/recommendations/${r.id}/dismiss`, { method: 'POST' });
       recommendations = recommendations.filter((x) => x.id !== r.id);
       render();
-    } catch (err) { alert(err.message); }
+      toast(`“${book.title}” foi para A comprar.`);
+      enrichTried = false; maybeEnrich();
+    } catch (err) { toast(err.message); }
   }
   if (dismissId) {
-    await api(`/api/recommendations/${dismissId}/dismiss`, { method: 'POST' });
+    await api(`/api/recommendations/${dismissId}/dismiss`, { method: 'POST' }).catch(() => {});
     recommendations = recommendations.filter((x) => x.id !== Number(dismissId));
     renderRecommendations();
   }
   if (pricesId) {
     const r = recommendations.find((x) => x.id === Number(pricesId));
-    const box = $(`#rec-offers-${r.id}`);
-    box.innerHTML = '<p class="hint">Consultando lojas…</p>';
-    try {
-      const { offers, cheapest } = await api(
-        `/api/prices?title=${encodeURIComponent(r.title)}&authors=${encodeURIComponent(r.authors)}`);
-      box.innerHTML = `<ul class="offers">${offers.map((o) => `
-        <li class="${o.store === cheapest ? 'cheapest' : ''}">
-          <a href="${esc(o.url)}" target="_blank" rel="noopener">${esc(o.store)}</a>
-          <span>${o.price_cents != null ? `<span class="price">${brl(o.price_cents)}</span>` : '<span class="hint">ver no site</span>'}
-          ${o.store === cheapest ? '<span class="tag">mais em conta</span>' : ''}</span>
-        </li>`).join('')}</ul>`;
-    } catch (err) { box.innerHTML = `<p class="error">${esc(err.message)}</p>`; }
+    loadOffers($(`#rec-offers-${r.id}`), r.title, r.authors);
   }
 });
 
 // ---------- início ----------
-api('/api/me').then(async ({ user: u }) => { user = u; await enterApp(); }).catch(() => {});
+api('/api/me').then(async ({ user: u }) => { user = u; await enterApp(); })
+  .catch(() => { $('#auth').hidden = false; });
