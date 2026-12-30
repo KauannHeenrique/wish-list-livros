@@ -45,6 +45,21 @@ $('#auth-form').addEventListener('submit', async (e) => {
     $('#auth-error').hidden = false;
   }
 });
+$('#import-btn').addEventListener('click', () => $('#import-file').click());
+$('#import-file').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    const r = await api('/api/books/import', { method: 'POST', body: data });
+    await loadBooks();
+    alert(`Importação concluída: ${r.imported} livro(s) adicionado(s)` +
+      (r.skipped ? `, ${r.skipped} já estava(m) na sua lista e foi(ram) ignorado(s).` : '.'));
+  } catch (err) {
+    alert('Não consegui importar: ' + err.message);
+  }
+});
 $('#logout').addEventListener('click', async () => {
   await api('/api/logout', { method: 'POST' });
   location.reload();
