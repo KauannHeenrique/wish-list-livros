@@ -88,6 +88,7 @@ async function enterApp() {
   $('#account-name').textContent = user.name || user.email;
   $('#avatar').textContent = (user.name || user.email || '?').trim().charAt(0).toUpperCase();
   await loadBooks();
+  loadCommunity();
   maybeEnrich();
 }
 async function loadBooks() {
@@ -195,6 +196,13 @@ function chipsHtml(b) {
     if (b.priority === 'high') chips.push('<span class="chip priority-high">★ quero muito</span>');
   } else if (tab === 'owned') {
     chips.push(`<span class="chip">${b.reading === 'reading' ? 'Lendo' : b.reading === 'read' ? 'Lido' : 'Na estante'}</span>`);
+  } else if (tab === 'community') {
+    const n = community.friends.length;
+    const pending = community.pending_received.length;
+    big = n ? `${n} amigo(s)` : 'Nenhum amigo ainda';
+    sub = pending ? `${pending} pedido(s) de amizade esperando você`
+      : n ? 'Veja o que seus amigos leem, querem e avaliaram.'
+      : 'Adicione alguém pelo nome ou e-mail para ver a estante um do outro.';
   } else if (tab === 'read') {
     chips.push(`<span class="chip">${b.possession === 'owned' ? 'Tenho' : b.possession === 'want' ? 'A comprar' : 'Não tenho'}</span>`);
   }
@@ -255,7 +263,7 @@ const TAB_EMPTY = {
 
 const HERO_LABEL = {
   want: 'Livros a comprar', owned: 'Livros que eu tenho',
-  read: 'Lidos', suggestions: 'Livros a comprar',
+  read: 'Lidos', suggestions: 'Livros a comprar', community: 'Comunidade',
 };
 const TAB_HINT = {
   want: 'Comprou algum? Marque Comprei que ele pula para Tenho.',
@@ -276,6 +284,13 @@ function renderHero(c, wantTotal) {
     big = c.owned ? `${c.owned} livro(s)` : 'Nenhum ainda';
     sub = c.owned ? `${shelf} na estante · ${readingOwned} lendo · ${readOwned} já lidos`
       : 'Marque Comprei num livro a comprar que ele vem pra cá.';
+  } else if (tab === 'community') {
+    const n = community.friends.length;
+    const pending = community.pending_received.length;
+    big = n ? `${n} amigo(s)` : 'Nenhum amigo ainda';
+    sub = pending ? `${pending} pedido(s) de amizade esperando você`
+      : n ? 'Veja o que seus amigos leem, querem e avaliaram.'
+      : 'Adicione alguém pelo nome ou e-mail para ver a estante um do outro.';
   } else if (tab === 'read') {
     big = c.read ? `${c.read} livro(s) lido(s)` : 'Nenhum ainda';
     sub = c.read ? `${readOwned} você tem · ${readNotOwned} você não tem` +
@@ -291,7 +306,7 @@ function renderHero(c, wantTotal) {
   $('#hero-sub').textContent = sub;
   $('#hero-right').innerHTML =
     `${c.owned} que eu tenho<br>${c.read} lido(s)` +
-    (tab !== 'want' && tab !== 'suggestions' && c.want
+    (tab !== 'want' && tab !== 'suggestions' && tab !== 'community' && c.want
       ? `<br>${c.want} a comprar · ${brl(wantTotal)}` : '');
 }
 function renderFilters(c) {
@@ -336,10 +351,16 @@ function render() {
   });
 
   const isSuggestions = tab === 'suggestions';
+  const isCommunity = tab === 'community';
   $('#suggestions').hidden = !isSuggestions;
-  $('#list-section').hidden = isSuggestions;
-  $('#add-box').hidden = isSuggestions;
+  $('#community').hidden = !isCommunity;
+  $('#list-section').hidden = isSuggestions || isCommunity;
+  $('#add-box').hidden = isSuggestions || isCommunity;
   if (isSuggestions) return renderRecommendations();
+  if (isCommunity) {
+    if (shelf) renderShelf(); else renderCommunity();
+    return;
+  }
 
   renderFilters(c);
   const list = sortBooks(books.filter(inTab).filter(inFilter));
@@ -363,7 +384,15 @@ async function removeBook(book) {
 }
 
 document.querySelectorAll('.tab').forEach((btn) =>
-  btn.addEventListener('click', () => { tab = btn.dataset.tab; filter = 'all'; render(); }));
+  btn.addEventListener('click', () => {
+    tab = btn.dataset.tab; filter = 'all';
+    if (tab !== 'community' && shelf) {
+      shelf = null;
+      $('#friend-shelf').hidden = true;
+      $('#community-main').hidden = false;
+    }
+    render();
+  }));
 
 $('#list').addEventListener('click', async (e) => {
   const card = e.target.closest('.book');
@@ -755,6 +784,373 @@ $('#rec-list').addEventListener('click', async (e) => {
     loadOffers($(`#rec-offers-${r.id}`), r.title, r.authors);
   }
 });
+
+
+// ---------- comunidade (amizades, estante somente leitura, feed) ----------
+let community = { friends: [], pending_received: [], pending_sent: [], privacy: null };
+let feedEvents = [];
+let cview = 'feed';
+let shelf = null; // { person, privacy, counts, books }
+let shelfFilter = 'all';
+
+const personAvatar = (name) =>
+  `<div class="avatar" aria-hidden="true">${esc((name || '?').trim().charAt(0).toUpperCase())}</div>`;
+
+async function loadCommunity() {
+  try {
+    community = await api('/api/community');
+  } catch { /* badge fica como está */ }
+  renderPendingBadge();
+}
+function renderPendingBadge() {
+  const n = community.pending_received.length;
+  const badge = $('#count-pending');
+  badge.textContent = n || '';
+  badge.hidden = !n;
+}
+async function refreshCommunity() {
+  await loadCommunity();
+  if (tab === 'community' && !shelf) renderCommunity();
+  render(); // hero/badge atualizados
+}
+
+function setCview(view) {
+  cview = view;
+  document.querySelectorAll('[data-cview]').forEach((b) =>
+    b.classList.toggle('active', b.dataset.cview === view));
+  document.querySelectorAll('[data-cpane]').forEach((pane) => {
+    pane.hidden = pane.dataset.cpane !== view;
+  });
+  if (view === 'feed') loadFeed();
+}
+document.querySelectorAll('[data-cview]').forEach((btn) =>
+  btn.addEventListener('click', () => setCview(btn.dataset.cview)));
+
+function relButton(person) {
+  if (person.relationship === 'friends') {
+    return `<button class="btn-chip primary" data-person-shelf="${person.id}">Ver estante</button>`;
+  }
+  if (person.relationship === 'pending_sent') {
+    return `<span class="chip">Pedido enviado</span>
+      <button class="btn-chip" data-person-cancel="${person.id}">Cancelar</button>`;
+  }
+  if (person.relationship === 'pending_received') {
+    return `<button class="btn-chip primary" data-person-accept="${person.id}">Aceitar</button>
+      <button class="btn-chip" data-person-reject="${person.id}">Recusar</button>`;
+  }
+  return `<button class="btn-chip primary" data-person-add="${person.id}">Adicionar</button>`;
+}
+function personCard(person, sub) {
+  return `<div class="person">
+    ${personAvatar(person.name)}
+    <div class="person-main">
+      <div class="person-name">${esc(person.name)}</div>
+      <div class="person-sub">${esc(sub ?? person.email_masked ?? '')}</div>
+    </div>
+    <div class="person-actions">${relButton(person)}</div>
+  </div>`;
+}
+
+const PRIVACY_ROWS = [
+  ['show_want', 'Lista de desejos (A comprar)', 'Amigos veem o que você quer comprar — ótimo para não repetir presente.'],
+  ['show_owned', 'Livros que eu tenho', 'Amigos veem os livros da sua estante.'],
+  ['show_reading', 'Lendo agora', 'Amigos veem o que você está lendo no momento.'],
+  ['show_read', 'Lidos e avaliações', 'Amigos veem os livros lidos, suas notas e resenhas.'],
+];
+function renderPrivacy() {
+  const p = community.privacy || {};
+  $('#privacy-list').innerHTML = PRIVACY_ROWS.map(([key, name, sub]) => `
+    <div class="privacy-row">
+      <div class="privacy-main">
+        <div class="privacy-name">${name}</div>
+        <div class="privacy-sub">${sub}</div>
+      </div>
+      <label class="switch" aria-label="${name}">
+        <input type="checkbox" data-privacy="${key}" ${p[key] ? 'checked' : ''}>
+        <span class="track"></span>
+      </label>
+    </div>`).join('');
+}
+$('#privacy-list').addEventListener('change', async (e) => {
+  const key = e.target.dataset.privacy;
+  if (!key) return;
+  try {
+    const { privacy } = await api('/api/community/privacy', {
+      method: 'PUT', body: { [key]: e.target.checked },
+    });
+    community.privacy = privacy;
+    toast(e.target.checked ? 'Agora seus amigos veem isso.' : 'Ocultado dos seus amigos.');
+  } catch (err) {
+    e.target.checked = !e.target.checked;
+    toast(err.message);
+  }
+});
+
+function renderFriends() {
+  const pending = community.pending_received;
+  $('#pending-box').innerHTML = pending.length ? `
+    <h3 class="community-h" style="margin-top:4px">Pedidos de amizade (${pending.length})</h3>
+    <div class="book-list">${pending.map((p) =>
+      personCard(p, 'quer ver sua estante e mostrar a dele(a)')).join('')}</div>` : '';
+  $('#friends-list').innerHTML = community.friends.map((p) => `
+    <div class="person">
+      ${personAvatar(p.name)}
+      <div class="person-main">
+        <div class="person-name">${esc(p.name)}</div>
+        <div class="person-sub">${esc(p.email_masked)}</div>
+      </div>
+      <div class="person-actions">
+        <button class="btn-chip primary" data-person-shelf="${p.id}">Ver estante</button>
+        <span class="confirm-slot"></span>
+        <button class="btn-chip" data-person-unfriend="${p.id}">Desfazer</button>
+      </div>
+    </div>`).join('');
+  $('#friends-empty').hidden = community.friends.length > 0;
+  const sent = community.pending_sent;
+  $('#sent-box').innerHTML = sent.length ? `
+    <h3 class="community-h">Pedidos enviados</h3>
+    <div class="book-list">${sent.map((p) => personCard(p, 'aguardando aceite')).join('')}</div>` : '';
+}
+
+const FEED_TEXT = {
+  added_want: (e) => `colocou <strong>${esc(e.book_title)}</strong> na lista de desejos`,
+  started_reading: (e) => `começou a ler <strong>${esc(e.book_title)}</strong>`,
+  finished_reading: (e) => `terminou de ler <strong>${esc(e.book_title)}</strong>`,
+  rated: (e) => `avaliou <strong>${esc(e.book_title)}</strong>`,
+};
+function timeAgo(iso) {
+  const then = new Date(String(iso).replace(' ', 'T') + (String(iso).endsWith('Z') ? '' : 'Z'));
+  const mins = Math.max(0, Math.round((Date.now() - then.getTime()) / 60000));
+  if (mins < 1) return 'agora mesmo';
+  if (mins < 60) return `há ${mins} min`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `há ${hours} h`;
+  const days = Math.round(hours / 24);
+  if (days < 30) return `há ${days} dia(s)`;
+  return then.toLocaleDateString('pt-BR');
+}
+async function loadFeed() {
+  try {
+    feedEvents = (await api('/api/community/feed')).events;
+  } catch { feedEvents = []; }
+  $('#feed-empty').hidden = feedEvents.length > 0;
+  $('#feed-list').innerHTML = feedEvents.map((e) => `
+    <div class="feed-item">
+      ${coverHtml({ title: e.book_title, authors: e.book_authors, cover_url: e.cover_url })}
+      <div class="feed-main">
+        <p class="feed-text"><strong>${esc(e.user_name)}</strong> ${(FEED_TEXT[e.type] || FEED_TEXT.added_want)(e)}</p>
+        ${e.book_authors ? `<p class="meta">${esc(e.book_authors)}</p>` : ''}
+        ${starsHtml(e.rating)}
+        <p class="feed-when">${timeAgo(e.created_at)}</p>
+      </div>
+    </div>`).join('');
+}
+
+function renderCommunity() {
+  renderPendingBadge();
+  renderFriends();
+  renderPrivacy();
+  setCview(cview);
+}
+
+// busca de pessoas
+let peopleTimer = null;
+async function searchPeople() {
+  const q = $('#people-q').value.trim();
+  const hint = $('#people-hint');
+  if (q.length < 2) {
+    $('#people-results').innerHTML = '';
+    hint.hidden = true;
+    return;
+  }
+  try {
+    const { results } = await api(`/api/community/search?q=${encodeURIComponent(q)}`);
+    hint.textContent = results.length ? '' :
+      'Ninguém encontrado. Confira o nome ou use o e-mail exato da conta.';
+    hint.hidden = !hint.textContent;
+    $('#people-results').innerHTML = results.map((p) => personCard(p)).join('');
+  } catch (err) {
+    hint.textContent = err.message;
+    hint.hidden = false;
+  }
+}
+$('#people-form').addEventListener('submit', (e) => { e.preventDefault(); searchPeople(); });
+$('#people-q').addEventListener('input', () => {
+  clearTimeout(peopleTimer);
+  peopleTimer = setTimeout(searchPeople, 350);
+});
+
+// ações sobre pessoas (delegação na seção inteira)
+$('#community').addEventListener('click', async (e) => {
+  const add = e.target.closest('[data-person-add]');
+  const accept = e.target.closest('[data-person-accept]');
+  const reject = e.target.closest('[data-person-reject]');
+  const cancel = e.target.closest('[data-person-cancel]');
+  const unfriend = e.target.closest('[data-person-unfriend]');
+  const shelfBtn = e.target.closest('[data-person-shelf]');
+  try {
+    if (add) {
+      add.disabled = true;
+      const r = await api('/api/community/friends/request', {
+        method: 'POST', body: { user_id: Number(add.dataset.personAdd) },
+      });
+      toast(r.status === 'friends' ? 'Vocês já são amigos!' : 'Pedido de amizade enviado.');
+      await refreshCommunity();
+      searchPeople();
+    } else if (accept) {
+      await api(`/api/community/friends/${accept.dataset.personAccept}/accept`, { method: 'POST' });
+      toast('Amizade aceita! Agora vocês veem a estante um do outro.');
+      await refreshCommunity();
+      searchPeople();
+    } else if (reject) {
+      await api(`/api/community/friends/${reject.dataset.personReject}/reject`, { method: 'POST' });
+      toast('Pedido recusado.');
+      await refreshCommunity();
+      searchPeople();
+    } else if (cancel) {
+      await api(`/api/community/friends/${cancel.dataset.personCancel}`, { method: 'DELETE' });
+      toast('Pedido cancelado.');
+      await refreshCommunity();
+      searchPeople();
+    } else if (unfriend) {
+      const card = unfriend.closest('.person');
+      const slot = card.querySelector('.confirm-slot');
+      slot.innerHTML = `<span class="confirm-remove">Desfazer amizade?
+        <button class="btn-chip danger" data-unfriend-yes="${unfriend.dataset.personUnfriend}">Sim</button>
+        <button class="btn-chip" data-unfriend-no>Cancelar</button></span>`;
+      unfriend.hidden = true;
+    } else if (e.target.closest('[data-unfriend-yes]')) {
+      const id = e.target.closest('[data-unfriend-yes]').dataset.unfriendYes;
+      await api(`/api/community/friends/${id}`, { method: 'DELETE' });
+      toast('Amizade desfeita.');
+      await refreshCommunity();
+    } else if (e.target.closest('[data-unfriend-no]')) {
+      renderFriends();
+    } else if (shelfBtn) {
+      await openShelf(Number(shelfBtn.dataset.personShelf));
+    }
+  } catch (err) {
+    toast(err.message);
+    if (add) add.disabled = false;
+  }
+});
+
+// ----- estante do amigo (somente leitura) -----
+async function openShelf(friendId) {
+  try {
+    shelf = await api(`/api/community/friends/${friendId}/shelf`);
+  } catch (err) {
+    toast(err.message);
+    return;
+  }
+  shelfFilter = 'all';
+  $('#community-main').hidden = true;
+  $('#friend-shelf').hidden = false;
+  renderShelf();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+$('#shelf-back').addEventListener('click', () => {
+  shelf = null;
+  $('#friend-shelf').hidden = true;
+  $('#community-main').hidden = false;
+  renderCommunity();
+});
+const SHELF_FILTERS = [
+  ['all', 'Todos'],
+  ['want', 'A comprar'],
+  ['owned', 'Tenho'],
+  ['reading', 'Lendo'],
+  ['read', 'Lidos'],
+];
+function shelfChips(b) {
+  const chips = [];
+  if (b.possession === 'want') chips.push('<span class="chip">A comprar</span>');
+  if (b.possession === 'owned') chips.push('<span class="chip">Tenho</span>');
+  if (b.reading === 'reading') chips.push('<span class="chip reading">Lendo</span>');
+  if (b.reading === 'read') chips.push('<span class="chip read">Lido</span>');
+  if (b.priority === 'high') chips.push('<span class="chip priority-high">★ quer muito</span>');
+  return chips.length ? `<div class="chips">${chips.join('')}</div>` : '';
+}
+function renderShelf() {
+  if (!shelf) return;
+  const { person, privacy, counts: c, books: shelfBooks } = shelf;
+  $('#shelf-title').textContent = `Estante de ${person.name}`;
+  const parts = [];
+  if (c.want != null) parts.push(`${c.want} a comprar`);
+  if (c.owned != null) parts.push(`${c.owned} que tem`);
+  if (c.reading != null) parts.push(`${c.reading} lendo`);
+  if (c.read != null) parts.push(`${c.read} lido(s)`);
+  const hidden = PRIVACY_ROWS.filter(([key]) => !privacy[key]).length;
+  $('#shelf-sub').textContent = (parts.join(' · ') || 'Nada visível por aqui.') +
+    ' · somente leitura' + (hidden ? ` · ${hidden} parte(s) oculta(s) pela privacidade` : '');
+  const available = SHELF_FILTERS.filter(([value]) =>
+    value === 'all' || c[value] != null);
+  $('#shelf-filters').innerHTML = available.map(([value, label]) =>
+    `<button class="filter-pill ${shelfFilter === value ? 'active' : ''}" data-sfilter="${value}">
+      ${label}${value !== 'all' ? ` (${c[value]})` : ''}</button>`).join('');
+  $('#shelf-filters').querySelectorAll('[data-sfilter]').forEach((btn) =>
+    btn.addEventListener('click', () => { shelfFilter = btn.dataset.sfilter; renderShelf(); }));
+  const inShelfFilter = (b) =>
+    shelfFilter === 'all' ? true :
+    shelfFilter === 'want' ? b.possession === 'want' :
+    shelfFilter === 'owned' ? b.possession === 'owned' :
+    shelfFilter === 'reading' ? b.reading === 'reading' :
+    b.reading === 'read';
+  const list = sortBooks(shelfBooks.filter(inShelfFilter));
+  $('#shelf-empty').hidden = list.length > 0;
+  $('#shelf-list').innerHTML = list.map((b) => `
+    <article class="book readonly" data-shelf-book="${b.id}" tabindex="0" role="button"
+      aria-label="Ver ${esc(b.title)}">
+      ${coverHtml(b)}
+      <div class="book-main">
+        <h3>${esc(b.title)}</h3>
+        <p class="meta">${esc(metaLine(b) || 'Autor desconhecido')}</p>
+        ${shelfChips(b)}
+        ${b.possession === 'want' && b.price_cents != null
+          ? `<div class="price-line"><span class="price">${brl(b.price_cents)}</span>
+             ${b.store_name ? `<span class="store">${esc(b.store_name)}</span>` : ''}</div>` : ''}
+        ${starsHtml(b.rating)}
+        ${b.reading === 'reading' && b.current_page && b.pages
+          ? `<p class="meta">pág. ${b.current_page} de ${b.pages}</p>` : ''}
+        ${b.review ? `<p class="reason">“${esc(b.review)}”</p>` : ''}
+      </div>
+    </article>`).join('');
+}
+$('#shelf-list').addEventListener('click', (e) => {
+  const card = e.target.closest('[data-shelf-book]');
+  if (!card || !shelf) return;
+  const book = shelf.books.find((b) => b.id === Number(card.dataset.shelfBook));
+  if (book) openFriendDetail(book, shelf.person.name);
+});
+function openFriendDetail(book, friendName) {
+  $('#detail-body').innerHTML = `
+    <div class="detail-head">
+      ${coverHtml(book)}
+      <div>
+        <h2>${esc(book.title)}</h2>
+        ${metaLine(book) ? `<p class="meta">${esc(metaLine(book))}</p>` : ''}
+        ${shelfChips(book)}
+        ${book.possession === 'want' && book.price_cents != null
+          ? `<div class="price-line"><span class="price">${brl(book.price_cents)}</span>
+             ${book.store_name ? `<span class="store">${esc(book.store_name)}</span>` : ''}</div>` : ''}
+        ${starsHtml(book.rating)}
+      </div>
+    </div>
+    ${book.description
+      ? `<p class="synopsis">${esc(book.description)}</p>`
+      : '<p class="synopsis hint">Sem descrição salva para este livro.</p>'}
+    ${book.review ? `<div class="detail-section">
+      <h3>Avaliação de ${esc(friendName)}</h3>
+      <p class="synopsis">“${esc(book.review)}”</p>
+    </div>` : ''}
+    <div class="detail-actions">
+      <button id="fd-close" class="btn-chip">Fechar</button>
+      <span class="hint">Estante de ${esc(friendName)} — somente leitura.</span>
+    </div>`;
+  const dialog = $('#detail');
+  if (!dialog.open) dialog.showModal();
+  $('#fd-close').addEventListener('click', () => dialog.close());
+}
 
 // ---------- início ----------
 api('/api/me').then(async ({ user: u }) => { user = u; await enterApp(); })
