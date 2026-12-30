@@ -10,6 +10,10 @@ e-mail e senha e tem a lista isolada das outras.
 - Clicar num livro abre a ficha com capa, sinopse, avaliação (estrelas +
   resenha), remover e comparador de preços.
 - Busca de livros só em português (Google Books, com Open Library de reserva).
+- **Importar**: botão no topo (logado) aceita um arquivo JSON exportado
+  (`{ "books": [...] }`) e insere os livros na sua conta sem duplicar
+  (título+autor), preservando posse, leitura, nota, resenha, preço,
+  sinopse e link.
 - Sugestões só aparecem ao clicar em **Gerar recomendações**, desconsiderando
   livros que você já tem ou que já estão na lista. Com `OPENAI_API_KEY`,
   usa IA; sem ela, sugere por autor/assunto.
